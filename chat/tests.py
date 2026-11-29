@@ -945,6 +945,7 @@ class AuthTemplateSecurityTests(TestCase):
         SECURE_SSL_REDIRECT=False,
         CSRF_COOKIE_SECURE=True,
         SESSION_COOKIE_SECURE=True,
+        SECURE_REFERRER_POLICY='same-origin',
     )
     def test_https_post_from_trusted_vercel_origin_passes_csrf_validation(self):
         client = Client(enforce_csrf_checks=True)
@@ -956,6 +957,7 @@ class AuthTemplateSecurityTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Referrer-Policy'], 'same-origin')
         self.assertTrue(client.cookies['csrftoken']['secure'])
         token = client.cookies['csrftoken'].value
         response = client.post(
@@ -968,6 +970,64 @@ class AuthTemplateSecurityTests(TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertNotEqual(response.status_code, 403)
+
+    @override_settings(
+        ALLOWED_HOSTS=['preview.farmaluz.example'],
+        CSRF_TRUSTED_ORIGINS=['https://asistente-botchat.vercel.app'],
+        SECURE_SSL_REDIRECT=False,
+        CSRF_COOKIE_SECURE=True,
+        SESSION_COOKIE_SECURE=True,
+        SECURE_REFERRER_POLICY='same-origin',
+    )
+    def test_https_post_without_origin_uses_same_origin_referer(self):
+        client = Client(enforce_csrf_checks=True)
+        login_url = reverse('chat:login')
+        origin = 'https://preview.farmaluz.example'
+        client.get(login_url, secure=True, HTTP_HOST='preview.farmaluz.example')
+        token = client.cookies['csrftoken'].value
+
+        response = client.post(
+            login_url,
+            {'csrfmiddlewaretoken': token},
+            secure=True,
+            HTTP_HOST='preview.farmaluz.example',
+            HTTP_REFERER=f'{origin}{login_url}',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertNotEqual(response.status_code, 403)
+
+    @override_settings(
+        ALLOWED_HOSTS=['preview.farmaluz.example'],
+        CSRF_TRUSTED_ORIGINS=['https://asistente-botchat.vercel.app'],
+        SECURE_SSL_REDIRECT=False,
+        CSRF_COOKIE_SECURE=True,
+        SESSION_COOKIE_SECURE=True,
+        SECURE_REFERRER_POLICY='same-origin',
+    )
+    def test_null_origin_remains_rejected_even_with_a_valid_csrf_token(self):
+        client = Client(enforce_csrf_checks=True)
+        login_url = reverse('chat:login')
+        client.get(login_url, secure=True, HTTP_HOST='preview.farmaluz.example')
+        token = client.cookies['csrftoken'].value
+
+        response = client.post(
+            login_url,
+            {'csrfmiddlewaretoken': token},
+            secure=True,
+            HTTP_HOST='preview.farmaluz.example',
+            HTTP_ORIGIN='null',
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_login_script_keeps_form_submission_native(self):
+        script_path = Path(__file__).resolve().parent / 'static' / 'chat' / 'js' / 'login.js'
+
+        self.assertNotIn(
+            'HTMLFormElement.prototype.submit.call(form)',
+            script_path.read_text(encoding='utf-8'),
+        )
 
     def test_auth_forms_render_captcha_under_csp(self):
         for url in (

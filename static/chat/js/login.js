@@ -46,11 +46,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     form?.addEventListener('submit', event => {
-        if (isSubmitting || !loadingOverlay || !submitBtn) return;
-        event.preventDefault();
+        if (isSubmitting) {
+            event.preventDefault();
+            return;
+        }
+        if (!loadingOverlay || !submitBtn) return;
         isSubmitting = true;
         loadingOverlay.hidden = false;
         submitBtn.disabled = true;
-        window.setTimeout(() => HTMLFormElement.prototype.submit.call(form), 500);
     });
 });
