@@ -32,7 +32,10 @@
                         <i class="fa-solid fa-shield-heart"></i>
                         <span>Sesión activa</span>
                     </div>
-                    <a class="ghost-link js-logout-link" href="{% url 'chat:logout' %}">Cerrar sesión</a>
+                    <form method="post" action="{% url 'chat:logout' %}" class="logout-form">
+                        {% csrf_token %}
+                        <button type="submit" class="ghost-link js-logout-link">Cerrar sesión</button>
+                    </form>
                 </div>
             </header>
                 <button class="toggle-commands-btn" id="toggleCommandsBtn" aria-expanded="false">
@@ -112,10 +115,11 @@
 
     <div hidden>{% csrf_token %}</div>
     {{ chat_history|json_script:"chat-history-data" }}
-    <script src="{% static 'chat/js/chat.js' %}?v=3" defer></script>
+    <script src="{% static 'chat/js/chat.js' %}?v=4" defer></script>
     <script src="{% static 'chat/js/session_timeout.js' %}" defer data-session-timeout
         data-logout-url="{% url 'chat:logout' %}"
         data-renew-url="{% url 'chat:renew_session' %}"
+        data-login-url="{% url 'chat:login' %}"
         data-last-activity="{{ last_activity }}"></script>
 </body>
 </html>

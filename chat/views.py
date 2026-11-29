@@ -1,7 +1,8 @@
 import json
 import secrets
-import traceback
-import binascii
+import hashlib
+import ipaddress
+import logging
 import re
 import unicodedata
 from collections import OrderedDict
@@ -9,9 +10,8 @@ from datetime import timedelta
 from difflib import SequenceMatcher
 
 from django.conf import settings
-from django.core import signing
 from django.core.mail import EmailMultiAlternatives
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import F, Prefetch, Q, Window
 from django.db.models.functions import RowNumber
 from django.http import JsonResponse
@@ -19,20 +19,17 @@ from django.shortcuts import redirect, render
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.encoding import force_bytes, force_str
 from django.utils.timezone import localtime
-from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from django.views.decorators.csrf import csrf_exempt
 from django.templatetags.static import static
 
-import re
 from django.contrib.auth.hashers import make_password, check_password
 from django.contrib import messages
 from django.views.decorators.http import require_GET, require_POST
 
-from .constants import SUPERADMIN_CEDULA
 from .forms import (
+    ChatMessageForm,
     LoginForm,
+    PasswordResetConfirmForm,
     PasswordResetRequestForm,
     RegistrationForm,
     SuperadminPasswordChangeForm,
@@ -41,8 +38,10 @@ from .forms import (
 from .models import (
     Almacen,
     BitacoraSuperadmin,
+    ChatRateLimit,
     ChatMessage,
     Clientes,
+    PasswordResetToken,
     Productos,
     ChatsOcultos,
 )
@@ -50,8 +49,10 @@ from .models import (
 #Configuraciones generales
 BOT_NAME = 'Lucy'
 BOT_EMOJI = '💁‍♀️'
-PASSWORD_RESET_SESSION_KEY = 'password_reset_request'
-PASSWORD_RESET_MAX_AGE = 60 * 60 * 24  # 24 horas
+PASSWORD_RESET_MAX_AGE = 15 * 60
+CHAT_RATE_LIMIT_COUNT = 20
+CHAT_RATE_LIMIT_WINDOW_SECONDS = 60
+logger = logging.getLogger(__name__)
 
 RAPID_COMMANDS = [
     ('productos', 'Ver y filtrar productos por categoría, compuesto u otros atributos'),
@@ -82,33 +83,32 @@ def _safe_product_list(queryset, limit=None, with_stock=False):
         if limit is not None:
             return list(queryset[:limit])
         return list(queryset)
-    except Exception as e:
-        print(f"--- ERROR CRÍTICO EN CONSULTA DE PRODUCTOS ---")
-        print(str(e))
-        print(f"----------------------------------------------")
+    except Exception as error:
+        logger.error('Product catalog query failed (%s).', type(error).__name__)
         return None
 
 
-def _record_superadmin_action(action_type, detail):
+def _record_superadmin_action(action_type, detail, *, request=None, superadmin=None):
+    if superadmin is None and request is not None:
+        superadmin = _admin_cliente(request)
+    if superadmin is None:
+        logger.warning('Superadmin audit entry skipped: no authenticated administrator.')
+        return
     BitacoraSuperadmin.objects.create(
-        superadmin_cedula=SUPERADMIN_CEDULA,
+        superadmin_cedula=superadmin.cedula,
         action_type=action_type,
         detail=detail,
+        ip_address=_remote_ip(request),
     )
 
 
-#configuracion de datos de admin
-def _ensure_superadmin_exists():
-    cliente, created = Clientes.objects.get_or_create(
-        cedula=SUPERADMIN_CEDULA,
-        defaults={
-            'nombre': 'Super',
-            'apellido': 'Admin',
-        },
-    )
-    if created:
-        cliente.save()
-    return cliente
+def _remote_ip(request):
+    if request is None:
+        return None
+    try:
+        return str(ipaddress.ip_address(request.META.get('REMOTE_ADDR', '')))
+    except ValueError:
+        return None
 
 
 def _auth_brand_context(extra=None):
@@ -120,74 +120,60 @@ def _auth_brand_context(extra=None):
         context.update(extra)
     return context
 
-#vistas de recuperacion de contraseña
-def _password_reset_session_payload(uidb64, token, correo):
-    return {
-        'uidb64': uidb64,
-        'token': token,
-        'correo': correo,
-        'expires_at': int((timezone.now() + timedelta(seconds=PASSWORD_RESET_MAX_AGE)).timestamp()),
-    }
+def _hash_reset_token(token):
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
 
-def _store_password_reset_state(request, uidb64, token, correo):
-    request.session[PASSWORD_RESET_SESSION_KEY] = _password_reset_session_payload(uidb64, token, correo)
-    request.session.set_expiry(PASSWORD_RESET_MAX_AGE)
-    request.session.modified = True
+def _client_conversation_key(cliente):
+    return f'cliente-{cliente.cliente_id}'
 
 
-def _clear_password_reset_state(request):
-    request.session.pop(PASSWORD_RESET_SESSION_KEY, None)
-    request.session.modified = True
+def _migrate_client_conversation_key(cliente):
+    conversation_key = _client_conversation_key(cliente)
+    with transaction.atomic():
+        old_keys = list(
+            ChatMessage.objects.filter(cliente=cliente)
+            .exclude(conversation_key=conversation_key)
+            .values_list('conversation_key', flat=True)
+            .distinct()
+        )
+        ChatMessage.objects.filter(cliente=cliente).update(
+            conversation_key=conversation_key,
+        )
+        for old_key in old_keys:
+            hidden_chats = ChatsOcultos.objects.filter(conversation_key=old_key)
+            for hidden_chat in hidden_chats:
+                target_exists = ChatsOcultos.objects.filter(
+                    superadmin_cedula=hidden_chat.superadmin_cedula,
+                    conversation_key=conversation_key,
+                ).exists()
+                if target_exists:
+                    hidden_chat.delete()
+                else:
+                    hidden_chat.conversation_key = conversation_key
+                    hidden_chat.save(update_fields=['conversation_key'])
 
 
-def _get_password_reset_state(request):
-    return request.session.get(PASSWORD_RESET_SESSION_KEY)
-
-
-def _build_reset_signature(uidb64, token):
-    """Construye una firma digital para el enlace de recuperación"""
-    payload = {
-        'uidb64': uidb64,
-        'token': token,
-    }
-    return signing.dumps(payload, salt='password-reset')
-
-
-def _decode_reset_signature(signed_token):
-    """Decodifica y verifica la firma digital"""
-    try:
-        payload = signing.loads(signed_token, salt='password-reset', max_age=PASSWORD_RESET_MAX_AGE)
-        
-        if not isinstance(payload, dict):
-            raise signing.BadSignature('Payload inválido')
-        
-        if 'uidb64' not in payload or 'token' not in payload:
-            raise signing.BadSignature('Faltan campos requeridos')
-        
-        return payload
-        
-    except signing.BadSignature as e:
-        print(f"❌ BadSignature: {e}")
-        raise
-    except signing.SignatureExpired as e:
-        print(f"❌ SignatureExpired: {e}")
-        raise
-    except Exception as e:
-        print(f"❌ Error en decode: {e}")
-        raise signing.BadSignature(f'Error al decodificar: {e}')
-
-
-def _cliente_from_uidb64(uidb64):
-    try:
-        cliente_id = force_str(urlsafe_base64_decode(uidb64))
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-    if not str(cliente_id).isdigit():
-        return None
-
-    return Clientes.objects.filter(cliente_id=int(cliente_id)).first()
+def _is_rate_limited(cliente, request):
+    remote_addr = request.META.get('REMOTE_ADDR', '')
+    identity = f'{cliente.cliente_id}:{remote_addr}'
+    key_hash = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+    now = timezone.now()
+    with transaction.atomic():
+        ChatRateLimit.objects.get_or_create(
+            key_hash=key_hash,
+            defaults={'window_started_at': now},
+        )
+        rate_limit = ChatRateLimit.objects.select_for_update().get(key_hash=key_hash)
+        if (now - rate_limit.window_started_at).total_seconds() >= CHAT_RATE_LIMIT_WINDOW_SECONDS:
+            rate_limit.window_started_at = now
+            rate_limit.request_count = 0
+        if rate_limit.request_count >= CHAT_RATE_LIMIT_COUNT:
+            rate_limit.save(update_fields=['window_started_at'])
+            return True
+        rate_limit.request_count += 1
+        rate_limit.save(update_fields=['window_started_at', 'request_count'])
+    return False
 
 #vistas para el correo de recuperacion
 def _password_reset_form_context(**extra):
@@ -197,16 +183,8 @@ def _password_reset_form_context(**extra):
 
 
 def _send_reset_email(cliente, reset_url):
-    """Envía el correo de recuperación"""
     if not settings.DEFAULT_FROM_EMAIL or not settings.EMAIL_HOST_USER or not settings.EMAIL_HOST_PASSWORD:
-        print(
-            '❌ SMTP incompleto: '
-            f'backend={settings.EMAIL_BACKEND}, '
-            f'host={settings.EMAIL_HOST!r}, '
-            f'usuario_configurado={bool(settings.EMAIL_HOST_USER)}, '
-            f'password_configurada={bool(settings.EMAIL_HOST_PASSWORD)}, '
-            f'remitente_configurado={bool(settings.DEFAULT_FROM_EMAIL)}'
-        )
+        logger.error('Password reset email is unavailable because SMTP is not configured.')
         raise RuntimeError(
             'Faltan EMAIL_HOST_USER, EMAIL_HOST_PASSWORD o DEFAULT_FROM_EMAIL en las variables de entorno.'
         )
@@ -221,7 +199,7 @@ def _send_reset_email(cliente, reset_url):
         'Para restablecer tu contraseña, haz clic en el siguiente enlace:',
         reset_url,
         '',
-        'Este enlace es válido por 24 horas.',
+        'Este enlace es válido por 15 minutos y solo puede usarse una vez.',
         '',
         'Si no realizaste esta solicitud, ignora este correo.',
         '',
@@ -242,10 +220,8 @@ def _send_reset_email(cliente, reset_url):
         )
         message.attach_alternative(html_body, 'text/html')
         message.send(fail_silently=False)
-        print(f"✅ Correo enviado a: {cliente.correo}")
-        print(f"🔗 Enlace: {reset_url}")
-    except Exception as e:
-        print(f"❌ Error al enviar correo: {e}")
+    except Exception as error:
+        logger.error('Password reset email delivery failed (%s).', type(error).__name__)
         raise
 
 #viista para el chat con el bot
@@ -543,7 +519,7 @@ class ChatBotFarmaluz:
                 PRODUCT_LIST_LIMIT,
             )
         except Exception as error:
-            print(f'Error consultando el catálogo: {error}')
+            logger.error('Product catalog listing failed (%s).', type(error).__name__)
             return _catalog_unavailable_message('Error al consultar la tabla de productos')
         if products is None:
             return _catalog_unavailable_message('Error al consultar la tabla de productos')
@@ -798,8 +774,27 @@ def _message_bubble_class(message):
     return 'superadmin' if message.sender == ChatMessage.Sender.BOT else 'client'
 
 
+def _admin_cliente(request):
+    if request is None or request.session.get('user_type') != 'admin':
+        return None
+    return Clientes.objects.filter(
+        cliente_id=request.session.get('cliente_id'),
+        role=Clientes.Role.SUPERADMIN,
+        bloqueado=False,
+    ).first()
+
+
 def _is_admin_session(request):
-    return request.session.get('user_type') == 'admin' and request.session.get('cliente_cedula') == SUPERADMIN_CEDULA
+    return _admin_cliente(request) is not None
+
+
+def _client_session(request):
+    if request.session.get('user_type') != 'client':
+        return None
+    return Clientes.objects.filter(
+        cliente_id=request.session.get('cliente_id'),
+        role=Clientes.Role.CLIENT,
+    ).first()
 
 
 def _serialize_message(message):
@@ -853,9 +848,10 @@ def _build_conversations(request=None):
 
     # Obtener lista de conversaciones ocultas desde la base de datos
     hidden = None
-    if request and _is_admin_session(request):
+    admin = _admin_cliente(request) if request else None
+    if admin:
         hidden = ChatsOcultos.objects.filter(
-            superadmin_cedula=SUPERADMIN_CEDULA
+            superadmin_cedula=admin.cedula
         ).values_list('conversation_key', flat=True)
 
     messages = ChatMessage.objects.annotate(
@@ -898,9 +894,11 @@ def login_view(request):
             return redirect('chat:admin_dashboard')
         if request.session.get('user_type') == 'client':
             return redirect('chat:bot_chat')
+        request.session.pop('login_prefill_cedula', None)
+        request.session.pop('registration_name', None)
         return render(request, 'login.html', {
             'login_form': LoginForm(),
-            'prefill_cedula': request.session.pop('login_prefill_cedula', ''),
+            'prefill_cedula': '',
             'registration_success': request.GET.get('registered') == '1',
             'session_expired': request.GET.get('expired') == '1',
             'assistant_name': BOT_NAME,
@@ -918,15 +916,21 @@ def login_view(request):
 
     cedula = form.cleaned_data['cedula']
     password = form.cleaned_data['password']
-
-    if cedula == SUPERADMIN_CEDULA:
-        cliente = _ensure_superadmin_exists()
-    else:
-        cliente = Clientes.objects.filter(cedula=cedula).first()
+    cliente = Clientes.objects.filter(cedula=cedula).first()
 
     if not cliente:
         return render(request, 'login.html', {
             'error_message': 'Cédula incorrecta o no registrada.',
+            'login_form': LoginForm(),
+            'prefill_cedula': cedula,
+            'assistant_name': BOT_NAME,
+            'assistant_emoji': BOT_EMOJI,
+        }, status=400)
+
+    if cliente.role not in {Clientes.Role.CLIENT, Clientes.Role.SUPERADMIN}:
+        logger.warning('Login rejected because the account has an unsupported role.')
+        return render(request, 'login.html', {
+            'error_message': 'No fue posible iniciar sesión con estas credenciales.',
             'login_form': LoginForm(),
             'prefill_cedula': cedula,
             'assistant_name': BOT_NAME,
@@ -964,28 +968,31 @@ def login_view(request):
         }, status=400)
 
     # 👇 GUARDAR EL CONVERSATION_KEY ANTES DE HACER FLUSH
-    old_conversation_key = request.session.get('conversation_key')
-
+    if cliente.role == Clientes.Role.CLIENT:
+        _migrate_client_conversation_key(cliente)
     request.session.flush()
-    request.session['user_type'] = 'admin' if cliente.cedula == SUPERADMIN_CEDULA else 'client'
+    request.session['user_type'] = (
+        'admin' if cliente.role == Clientes.Role.SUPERADMIN else 'client'
+    )
     request.session['last_activity'] = timezone.now().timestamp()
     request.session['cliente_id'] = cliente.cliente_id
-    request.session['cliente_cedula'] = cliente.cedula
     request.session['cliente_nombre'] = _client_display_name(cliente)
-    request.session['cliente_summary'] = _client_summary(cliente)
+    if cliente.role == Clientes.Role.CLIENT:
+        request.session['conversation_key'] = _client_conversation_key(cliente)
 
-    if old_conversation_key:
-        request.session['conversation_key'] = old_conversation_key
-    else:
-        request.session['conversation_key'] = cliente.cedula
-
-    if cliente.cedula == SUPERADMIN_CEDULA:
+    if cliente.role == Clientes.Role.SUPERADMIN:
         _record_superadmin_action(
             BitacoraSuperadmin.Action.LOGIN,
             'Inicio de sesión del superadministrador.',
+            request=request,
+            superadmin=cliente,
         )
 
-    redirect_url = reverse('chat:admin_dashboard') if cliente.cedula == SUPERADMIN_CEDULA else reverse('chat:bot_chat')
+    redirect_url = (
+        reverse('chat:admin_dashboard')
+        if cliente.role == Clientes.Role.SUPERADMIN
+        else reverse('chat:bot_chat')
+    )
     return redirect(redirect_url)
 
 
@@ -1016,21 +1023,30 @@ def registro_view(request):
         }, status=400)
 
     data = form.cleaned_data
-    cliente = Clientes.objects.create(
-        cedula=data['cedula'],
-        correo=data['correo'],
-        nombre=data['nombre'],
-        apellido=data['apellido'],
-        patologia=data['patologia'],
-        genero=data['genero'],
-        direccion=data['direccion'],
-        n_telefono=data['n_telefono'],
-        fecha_nacimiento=data['fecha_nacimiento'],
-        password=make_password(data['password']),
-    )
+    try:
+        with transaction.atomic():
+            cliente = Clientes.objects.create(
+                cedula=data['cedula'],
+                correo=data['correo'],
+                nombre=data['nombre'],
+                apellido=data['apellido'],
+                patologia=data['patologia'],
+                genero=data['genero'],
+                direccion=data['direccion'],
+                n_telefono=data['n_telefono'],
+                fecha_nacimiento=data['fecha_nacimiento'],
+                password=make_password(data['password']),
+            )
+    except IntegrityError:
+        logger.info('Registration rejected due to a conflicting unique field.')
+        form.add_error(None, 'No fue posible completar el registro con los datos proporcionados.')
+        return render(request, 'registro.html', {
+            'registration_form': form,
+            'latest_eligible_birth_date': latest_eligible_birth_date(),
+            'assistant_name': BOT_NAME,
+            'assistant_emoji': BOT_EMOJI,
+        }, status=400)
 
-    request.session['login_prefill_cedula'] = cliente.cedula
-    request.session['registration_name'] = _client_display_name(cliente)
     return redirect(f"{reverse('chat:login')}?registered=1")
 
 
@@ -1038,17 +1054,17 @@ def chat_view(request):
     if _is_admin_session(request):
         return redirect('chat:admin_dashboard')
 
-    if request.session.get('user_type') != 'client':
+    cliente = _client_session(request)
+    if cliente is None:
         return redirect('chat:login')
 
-    cliente = Clientes.objects.filter(cliente_id=request.session.get('cliente_id')).first()
-    conversation_key = request.session.get('conversation_key') or request.session.get('cliente_cedula') or ''
+    conversation_key = request.session.get('conversation_key') or _client_conversation_key(cliente)
 
     cliente_nombre = request.session.get('cliente_nombre', 'Cliente')
     chat_history, history_has_more = _get_chat_history(conversation_key)
     return render(request, 'chat/index.html', {
         'cliente_nombre': cliente_nombre,
-        'cliente_cedula': request.session.get('cliente_cedula', ''),
+        'cliente_cedula': cliente.cedula,
         'cliente_display_name': _conversation_label(cliente) if cliente else cliente_nombre,
         'assistant_name': BOT_NAME,
         'assistant_emoji': BOT_EMOJI,
@@ -1062,7 +1078,8 @@ def chat_view(request):
 
 @require_GET
 def chat_history_view(request):
-    if request.session.get('user_type') != 'client':
+    cliente = _client_session(request)
+    if cliente is None:
         return JsonResponse({'error': 'Debes iniciar sesión como cliente.'}, status=403)
 
     before_id = request.GET.get('before_id')
@@ -1074,11 +1091,7 @@ def chat_history_view(request):
         if before_id <= 0:
             return JsonResponse({'error': 'El cursor del historial no es válido.'}, status=400)
 
-    conversation_key = (
-        request.session.get('conversation_key')
-        or request.session.get('cliente_cedula')
-        or ''
-    )
+    conversation_key = request.session.get('conversation_key') or _client_conversation_key(cliente)
     history, has_more = _get_message_page(conversation_key, before_id)
     return JsonResponse({'messages': history, 'has_more': has_more})
 
@@ -1091,8 +1104,9 @@ def admin_conversation_history_view(request):
     conversation_key = request.GET.get('conversation_key', '')
     if not conversation_key:
         return JsonResponse({'error': 'La conversación solicitada no es válida.'}, status=400)
+    admin = _admin_cliente(request)
     if ChatsOcultos.objects.filter(
-        superadmin_cedula=SUPERADMIN_CEDULA,
+        superadmin_cedula=admin.cedula,
         conversation_key=conversation_key,
     ).exists():
         return JsonResponse({'error': 'La conversación no está disponible.'}, status=404)
@@ -1107,6 +1121,13 @@ def admin_conversation_history_view(request):
             return JsonResponse({'error': 'El cursor del historial no es válido.'}, status=400)
 
     history, has_more = _get_message_page(conversation_key, before_id)
+    reference = hashlib.sha256(conversation_key.encode('utf-8')).hexdigest()[:12]
+    _record_superadmin_action(
+        BitacoraSuperadmin.Action.VIEW_CONVERSATION,
+        f'Consulta de conversación en monitoreo (referencia {reference}).',
+        request=request,
+        superadmin=admin,
+    )
     return JsonResponse({'messages': history, 'has_more': has_more})
 
 
@@ -1117,6 +1138,11 @@ def admin_dashboard_view(request):
     if not _is_admin_session(request):
         return redirect('chat:login')
 
+    _record_superadmin_action(
+        BitacoraSuperadmin.Action.VIEW_MONITORING,
+        'Consulta de datos de clientes y conversaciones en el panel de monitoreo.',
+        request=request,
+    )
     return _render_admin_dashboard(request)
 
 
@@ -1169,6 +1195,8 @@ def superadmin_password_change_view(request):
         _record_superadmin_action(
             BitacoraSuperadmin.Action.PASSWORD_CHANGE,
             'El superadministrador actualizó su contraseña.',
+            request=request,
+            superadmin=cliente,
         )
     messages.success(request, 'La contraseña del superadministrador se actualizó correctamente.')
     return redirect('chat:admin_dashboard')
@@ -1199,116 +1227,162 @@ def manual_usuario_view(request):
     return render(request, 'manual_usuario.html', _auth_brand_context())
 
 
+@require_POST
 def logout_view(request):
-    if _is_admin_session(request):
+    admin = _admin_cliente(request)
+    if admin:
         _record_superadmin_action(
             BitacoraSuperadmin.Action.LOGOUT,
             'Cierre de sesión del superadministrador.',
+            request=request,
+            superadmin=admin,
         )
     request.session.flush()
     login_url = reverse('chat:login')
-    if request.GET.get('expired') == '1':
+    if request.POST.get('expired') == '1':
         return redirect(f'{login_url}?expired=1')
     return redirect(login_url)
 
 
+@require_POST
 def toggle_bloqueo_cliente(request, cliente_id):
     if not _is_admin_session(request):
-        return redirect('chat:login')
+        return JsonResponse({'error': 'No autorizado.'}, status=403)
 
     cliente = Clientes.objects.filter(cliente_id=cliente_id).first()
-    if cliente:
-        cliente.bloqueado = not cliente.bloqueado
-        cliente.save(update_fields=['bloqueado'])
-        action_type = (
-            BitacoraSuperadmin.Action.BLOCK
-            if cliente.bloqueado
-            else BitacoraSuperadmin.Action.UNBLOCK
-        )
-        _record_superadmin_action(
-            action_type,
-            f'Usuario afectado: {cliente.cedula} ({_client_display_name(cliente)}).',
-        )
+    if cliente is None:
+        return JsonResponse({'error': 'El usuario no existe.'}, status=404)
+    cliente.bloqueado = not cliente.bloqueado
+    cliente.save(update_fields=['bloqueado'])
+    action_type = (
+        BitacoraSuperadmin.Action.BLOCK
+        if cliente.bloqueado
+        else BitacoraSuperadmin.Action.UNBLOCK
+    )
+    _record_superadmin_action(
+        action_type,
+        f'Usuario afectado: {cliente.cedula} ({_client_display_name(cliente)}).',
+        request=request,
+    )
 
-    return redirect('chat:admin_dashboard')
+    return JsonResponse({'success': True, 'blocked': cliente.bloqueado})
 
 
 # ============================================
 # FUNCIÓN MODIFICADA - Cuando el usuario escribe, el chat reaparece
 # ============================================
-@csrf_exempt
+@require_POST
 def enviar_mensaje(request):
-    if request.method == 'POST':
-        try:
-            if request.session.get('user_type') != 'client':
-                return JsonResponse({
-                    'error': 'Debes iniciar sesión como cliente para enviar mensajes.',
-                    'success': False,
-                }, status=403)
+    cliente = _client_session(request)
+    if cliente is None:
+        return JsonResponse({
+            'error': 'Debes iniciar sesión como cliente para enviar mensajes.',
+            'success': False,
+        }, status=403)
+    if cliente.bloqueado:
+        return JsonResponse({
+            'error': 'Usuario bloqueado',
+            'success': False,
+            'blocked': True,
+        }, status=403)
+    if _is_rate_limited(cliente, request):
+        return JsonResponse({
+            'error': 'Has enviado demasiados mensajes. Inténtalo nuevamente en un minuto.',
+            'success': False,
+        }, status=429)
 
-            data = json.loads(request.body)
-            mensaje = data.get('mensaje', '')
-            cliente_id = request.session.get('cliente_id')
-            cliente = Clientes.objects.filter(cliente_id=cliente_id).first()
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({'error': 'La solicitud no tiene un formato válido.', 'success': False}, status=400)
+    if not isinstance(data, dict) or not isinstance(data.get('mensaje'), str):
+        return JsonResponse({
+            'error': 'El mensaje es obligatorio y no puede superar los 2000 caracteres.',
+            'success': False,
+        }, status=400)
+    form = ChatMessageForm(data={'message': data['mensaje']})
+    if not form.is_valid():
+        return JsonResponse({
+            'error': 'El mensaje es obligatorio y no puede superar los 2000 caracteres.',
+            'success': False,
+        }, status=400)
 
-            if not cliente:
-                return JsonResponse({
-                    'error': 'La sesión del cliente no es válida.',
-                    'success': False,
-                }, status=401)
+    mensaje = form.cleaned_data['message']
+    conversation_key = (
+        request.session.get('conversation_key')
+        or _client_conversation_key(cliente)
+    )
+    request.session['conversation_key'] = conversation_key
+    ChatsOcultos.objects.filter(conversation_key=conversation_key).delete()
 
-            if cliente.bloqueado:
-                return JsonResponse({
-                    'error': 'Usuario bloqueado',
-                    'success': False,
-                    'blocked': True,
-                }, status=403)
+    try:
+        client_message = ChatMessage.objects.create(
+            cliente=cliente,
+            conversation_key=conversation_key,
+            sender=ChatMessage.Sender.CLIENT,
+            message=mensaje,
+        )
+        respuesta = bot.procesar_mensaje(mensaje)
+        bot_message = ChatMessage.objects.create(
+            cliente=cliente,
+            conversation_key=conversation_key,
+            sender=ChatMessage.Sender.BOT,
+            message=respuesta,
+        )
+    except Exception as error:
+        logger.error('Message processing failed (%s).', type(error).__name__)
+        return JsonResponse({
+            'error': 'No fue posible procesar el mensaje. Inténtalo nuevamente.',
+            'success': False,
+        }, status=500)
 
-            if not mensaje.strip():
-                return JsonResponse({
-                    'error': 'El mensaje no puede estar vacío.',
-                    'success': False,
-                }, status=400)
+    return JsonResponse({
+        'respuesta': respuesta,
+        'client_time': _format_message_time(client_message.created_at),
+        'response_time': _format_message_time(bot_message.created_at),
+        'success': True,
+    })
 
-            conversation_key = request.session.get('conversation_key') or cliente.cedula
-            request.session['conversation_key'] = conversation_key
 
-            # ELIMINAR EL CHAT DE LA LISTA DE OCULTOS (SI EXISTE) - PARA QUE REAPAREZCA
-            ChatsOcultos.objects.filter(
-                superadmin_cedula=SUPERADMIN_CEDULA,
-                conversation_key=conversation_key
-            ).delete()
+@require_POST
+def chatbot_api(request):
+    cliente = _client_session(request)
+    if cliente is None:
+        return JsonResponse({'error': 'Autenticación requerida.'}, status=401)
+    if cliente.bloqueado:
+        return JsonResponse({'error': 'Usuario bloqueado.'}, status=403)
+    if _is_rate_limited(cliente, request):
+        return JsonResponse({'error': 'Límite de solicitudes excedido.'}, status=429)
 
-            client_message = ChatMessage.objects.create(
-                cliente=cliente,
-                conversation_key=conversation_key,
-                sender=ChatMessage.Sender.CLIENT,
-                message=mensaje.strip(),
-            )
-            
-            respuesta = bot.procesar_mensaje(mensaje)
-            bot_message = ChatMessage.objects.create(
-                cliente=cliente,
-                conversation_key=conversation_key,
-                sender=ChatMessage.Sender.BOT,
-                message=respuesta,
-            )
-            
-            return JsonResponse({
-                'respuesta': respuesta,
-                'client_time': _format_message_time(client_message.created_at),
-                'response_time': _format_message_time(bot_message.created_at),
-                'success': True
-            })
-        except Exception as e:
-            print(f"ERROR: {e}")
-            return JsonResponse({
-                'error': str(e),
-                'respuesta': f"Error: {str(e)}",
-                'success': False
-            }, status=500)
-    
-    return JsonResponse({'error': 'Método no permitido'}, status=405)
+    try:
+        data = json.loads(request.body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({'error': 'La solicitud no tiene un formato válido.'}, status=400)
+    if not isinstance(data, dict):
+        return JsonResponse({'error': 'La solicitud no tiene un formato válido.'}, status=400)
+    message = data.get('message', data.get('mensaje', ''))
+    if not isinstance(message, str):
+        return JsonResponse({
+            'error': 'El mensaje es obligatorio y no puede superar los 2000 caracteres.',
+        }, status=400)
+    form = ChatMessageForm(data={'message': message})
+    if not form.is_valid():
+        return JsonResponse({
+            'error': 'El mensaje es obligatorio y no puede superar los 2000 caracteres.',
+        }, status=400)
+
+    try:
+        response = bot.procesar_mensaje(form.cleaned_data['message'])
+    except Exception as error:
+        logger.error('Chatbot API processing failed (%s).', type(error).__name__)
+        return JsonResponse({
+            'error': 'No fue posible procesar el mensaje. Inténtalo nuevamente.',
+        }, status=500)
+    return JsonResponse({
+        'success': True,
+        'response': response,
+        'respuesta': response,
+    })
 
 
 # ============================================
@@ -1324,36 +1398,40 @@ def password_reset_request(request):
                 'form': form,
             }, status=400)
 
-        try:
-            cliente = Clientes.objects.get(correo__iexact=form.cleaned_data['correo'])
+        cliente = Clientes.objects.filter(
+            correo__iexact=form.cleaned_data['correo'],
+            role=Clientes.Role.CLIENT,
+        ).first()
+        if cliente is not None:
             token = secrets.token_urlsafe(32)
-            uidb64 = urlsafe_base64_encode(force_bytes(cliente.cliente_id))
-            signed_token = _build_reset_signature(uidb64, token)
-            email_token = urlsafe_base64_encode(force_bytes(signed_token))
-            reset_path = reverse('chat:password_reset_confirm', kwargs={
-                'signed_token': email_token,
-            })
-            public_url = settings.PUBLIC_URL
-            if public_url and any(character in public_url for character in '[]()'):
-                print('PUBLIC_URL contiene formato inválido; se usará el dominio de la solicitud.')
-                public_url = ''
-            reset_url = f'{public_url}{reset_path}' if public_url else request.build_absolute_uri(reset_path)
-            _send_reset_email(cliente, reset_url)
-            return redirect('chat:password_reset_done')
-        except Clientes.DoesNotExist:
-            return render(request, 'chat/password_reset_form.html', {
-                **_password_reset_form_context(),
-                'form': PasswordResetRequestForm(),
-                'error_message': 'No existe un cliente con este correo electrónico.',
-            }, status=400)
-        except Exception as error:
-            print(f'Error en password_reset_request: {error}')
-            traceback.print_exc()
-            return render(request, 'chat/password_reset_form.html', {
-                **_password_reset_form_context(),
-                'form': PasswordResetRequestForm(),
-                'error_message': 'No fue posible enviar el correo. Intenta nuevamente más tarde.',
-            }, status=500)
+            reset_token = None
+            try:
+                with transaction.atomic():
+                    PasswordResetToken.objects.filter(
+                        cliente=cliente,
+                        used_at__isnull=True,
+                    ).update(used_at=timezone.now())
+                    reset_token = PasswordResetToken.objects.create(
+                        cliente=cliente,
+                        token_hash=_hash_reset_token(token),
+                    )
+                reset_path = reverse('chat:password_reset_confirm')
+                public_url = settings.PUBLIC_URL.strip().rstrip('/')
+                if public_url and any(character in public_url for character in '[]()'):
+                    public_url = ''
+                reset_url = (
+                    f'{public_url}{reset_path}#{token}'
+                    if public_url
+                    else f'{request.build_absolute_uri(reset_path)}#{token}'
+                )
+                _send_reset_email(cliente, reset_url)
+            except Exception as error:
+                logger.error('Password reset request failed (%s).', type(error).__name__)
+                if reset_token is not None:
+                    reset_token.used_at = timezone.now()
+                    reset_token.save(update_fields=['used_at'])
+
+        return redirect('chat:password_reset_done')
 
     return render(request, 'chat/password_reset_form.html', {
         **_password_reset_form_context(),
@@ -1362,109 +1440,73 @@ def password_reset_request(request):
 
 
 def password_reset_done(request):
-    """Confirmación de envío de correo"""
+    """Confirmación genérica para evitar enumerar cuentas registradas."""
     return render(request, 'chat/password_reset_done.html', _auth_brand_context())
 
 
-def password_reset_confirm(request, signed_token):
-    """Confirmar nueva Contraseña - Verificación por firma digital"""
-    try:
-        print(f"Token recibido: {signed_token[:50]}...")
+def password_reset_confirm(request):
+    form = PasswordResetConfirmForm(request.POST or None)
+    if request.method == 'GET':
+        return render(request, 'chat/password_reset_confirm.html', {
+            **_password_reset_form_context(),
+            'form': form,
+        })
 
-        # Los enlaces nuevos usan Base64 URL-safe para evitar que los clientes
-        # de correo separen el token por sus caracteres especiales.
-        try:
-            decoded_token = force_str(urlsafe_base64_decode(signed_token))
-            if ':' in decoded_token:
-                signed_token = decoded_token
-        except (TypeError, ValueError, OverflowError, binascii.Error):
-            pass
-        
-        # Decodificar el token firmado
-        payload = _decode_reset_signature(signed_token)
-        uidb64 = payload['uidb64']
-        token = payload['token']
-        
-        print(f"UIDB64 decodificado: {uidb64}")
-        print(f"Token decodificado: {token[:20]}...")
-        
-        # Obtener cliente
-        cliente = _cliente_from_uidb64(uidb64)
-        if not cliente:
-            print(f"Cliente no encontrado para UIDB64: {uidb64}")
-            return render(request, 'chat/password_reset_confirm.html', {
-                'error_message': 'Cliente no encontrado. El enlace es inválido.'
-            })
-        
-        print(f"Cliente encontrado: {cliente.cedula} - {cliente.correo}")
-        
-        if request.method == 'POST':
-            new_password = request.POST.get('new_password1', '').strip()
-            confirm_password = request.POST.get('new_password2', '').strip()
-            
-            # Validaciones
-            if not new_password or not confirm_password:
+    if not form.is_valid():
+        return render(request, 'chat/password_reset_confirm.html', {
+            **_password_reset_form_context(),
+            'form': form,
+            'error_message': 'Revisa la contraseña y vuelve a intentarlo.',
+        }, status=400)
+
+    token_hash = _hash_reset_token(form.cleaned_data['reset_token'])
+    now = timezone.now()
+    try:
+        with transaction.atomic():
+            reset_token = PasswordResetToken.objects.select_for_update().filter(
+                token_hash=token_hash,
+            ).first()
+            if (
+                reset_token is None
+                or reset_token.used_at is not None
+                or now - reset_token.created_at >= timedelta(seconds=PASSWORD_RESET_MAX_AGE)
+            ):
                 return render(request, 'chat/password_reset_confirm.html', {
-                    'cliente': cliente,
-                    'nombre_completo': _full_name(cliente) or 'Cliente',
-                    'error_message': 'Debes ingresar y confirmar la nueva contraseña.'
-                })
-            
-            if len(new_password) < 16:
-                return render(request, 'chat/password_reset_confirm.html', {
-                    'cliente': cliente,
-                    'nombre_completo': _full_name(cliente) or 'Cliente',
-                    'error_message': '⚠️ La contraseña debe tener al menos 16 caracteres.'
-                })
-            
-            if new_password != confirm_password:
-                return render(request, 'chat/password_reset_confirm.html', {
-                    'cliente': cliente,
-                    'nombre_completo': _full_name(cliente) or 'Cliente',
-                    'error_message': 'Las contraseñas no coinciden.'
-                })
-            
-            # Hashear la contraseña antes de guardar
-            from django.contrib.auth.hashers import make_password
-            cliente.password = make_password(new_password)
-            cliente.save()
-            
-            print(f"Contraseña actualizada para: {cliente.correo}")
-            
-            # Limpiar sesión si existe
-            _clear_password_reset_state(request)
-            messages.success(request, 'Tu contraseña se actualizó correctamente.')
-            return redirect('chat:login')
-        
+                    **_password_reset_form_context(),
+                    'form': form,
+                    'error_message': 'El enlace no es válido o expiró. Solicita uno nuevo.',
+                }, status=400)
+
+            cliente = Clientes.objects.select_for_update().get(pk=reset_token.cliente_id)
+            cliente.password = make_password(form.cleaned_data['new_password1'])
+            cliente.save(update_fields=['password'])
+            reset_token.used_at = now
+            reset_token.save(update_fields=['used_at'])
+            PasswordResetToken.objects.filter(
+                cliente=cliente,
+                used_at__isnull=True,
+            ).exclude(pk=reset_token.pk).update(used_at=now)
+    except Clientes.DoesNotExist:
+        logger.warning('Password reset token references a missing account.')
         return render(request, 'chat/password_reset_confirm.html', {
-            'cliente': cliente,
-            'nombre_completo': _full_name(cliente) or 'Cliente'
-        })
-        
-    except signing.BadSignature as e:
-        print(f"BadSignature error: {e}")
-        error_msg = str(e)
-        if 'No ":" found in value' in error_msg:
-            print("Token ya usado - Redirigiendo a página de éxito")
-            return redirect('chat:password_reset_complete')
+            **_password_reset_form_context(),
+            'form': form,
+            'error_message': 'El enlace no es válido o expiró. Solicita uno nuevo.',
+        }, status=400)
+    except Exception as error:
+        logger.error('Password reset confirmation failed (%s).', type(error).__name__)
         return render(request, 'chat/password_reset_confirm.html', {
-            'error_message': 'El enlace es inválido o ha sido manipulado. Solicita un nuevo enlace.'
-        })
-    except signing.SignatureExpired as e:
-        print(f"SignatureExpired error: {e}")
-        return render(request, 'chat/password_reset_confirm.html', {
-            'error_message': 'El enlace ha expirado. Solicita un nuevo enlace de recuperación.'
-        })
-    except Exception as e:
-        print(f"Error general en password_reset_confirm: {e}")
-        traceback.print_exc()
-        return render(request, 'chat/password_reset_confirm.html', {
-            'error_message': f'Error: {str(e)}'
-        })
+            **_password_reset_form_context(),
+            'form': form,
+            'error_message': 'No fue posible actualizar la contraseña. Inténtalo más tarde.',
+        }, status=500)
+
+    messages.success(request, 'Tu contraseña se actualizó correctamente.')
+    return redirect('chat:login')
 
 
 def password_reset_complete(request):
-    """Contraseña actualizada exitosamente"""
+    """Contraseña actualizada exitosamente."""
     return render(request, 'chat/password_reset_complete.html', _auth_brand_context())
 
 
@@ -1472,36 +1514,40 @@ def password_reset_complete(request):
 # BORRAR CONVERSACIÓN (SUPERADMIN) - GUARDADO EN BD
 # ============================================
 
-@csrf_exempt
+@require_POST
 def borrar_conversacion(request):
     """Elimina una conversación del panel del SuperAdmin (guardado en BD)"""
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Método no permitido'}, status=405)
-    
     # Verificar que sea SuperAdmin
     if not _is_admin_session(request):
         return JsonResponse({'error': 'No autorizado'}, status=403)
     
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse({'error': 'La solicitud no tiene un formato válido.'}, status=400)
         conversation_key = data.get('conversation_key')
-        
-        if not conversation_key:
-            return JsonResponse({'error': 'Falta conversation_key'}, status=400)
+        if not isinstance(conversation_key, str) or not conversation_key or len(conversation_key) > 100:
+            return JsonResponse({'error': 'La conversación solicitada no es válida.'}, status=400)
         
         # 👇 GUARDAR EN BASE DE DATOS
+        admin = _admin_cliente(request)
         _, created = ChatsOcultos.objects.get_or_create(
-            superadmin_cedula=SUPERADMIN_CEDULA,
+            superadmin_cedula=admin.cedula,
             conversation_key=conversation_key
         )
         if created:
+            reference = hashlib.sha256(conversation_key.encode('utf-8')).hexdigest()[:12]
             _record_superadmin_action(
                 BitacoraSuperadmin.Action.HIDE_CHAT,
-                f'Conversación ocultada del panel: {conversation_key}.',
+                f'Conversación ocultada del panel (referencia {reference}).',
+                request=request,
+                superadmin=admin,
             )
         
         return JsonResponse({'success': True, 'message': 'Chat oculto del panel'})
         
-    except Exception as e:
-        print(f"❌ Error al borrar conversación: {e}")
-        return JsonResponse({'error': str(e)}, status=500)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({'error': 'La solicitud no tiene un formato válido.'}, status=400)
+    except Exception as error:
+        logger.error('Conversation removal failed (%s).', type(error).__name__)
+        return JsonResponse({'error': 'No fue posible actualizar la conversación.'}, status=500)

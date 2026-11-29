@@ -2,6 +2,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const password = document.getElementById('password');
     const confirmPassword = document.getElementById('confirm_password');
     const form = document.getElementById('resetForm');
+    const resetToken = document.getElementById('id_reset_token');
+    const resetTokenError = document.getElementById('resetTokenError');
+    if (resetToken && window.location.hash.length > 1) {
+        resetToken.value = window.location.hash.slice(1);
+        if (resetTokenError) resetTokenError.hidden = true;
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    }
+
     const requirements = [
         [document.getElementById('reqLength'), value => value.length >= 16],
         [document.getElementById('reqUppercase'), value => /[A-Z]/.test(value)],
@@ -58,6 +66,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
     form?.addEventListener('submit', event => {
+        if (resetToken && !resetToken.value) {
+            event.preventDefault();
+            if (resetTokenError) resetTokenError.hidden = false;
+            password?.focus();
+            return;
+        }
+        if (resetTokenError) resetTokenError.hidden = true;
         if (password && confirmPassword && password.value !== confirmPassword.value) {
             event.preventDefault();
             confirmPassword.setCustomValidity('Las contraseñas no coinciden.');

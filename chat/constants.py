@@ -1,1 +1,0 @@
-SUPERADMIN_CEDULA = 'SuperAdminFarmaLuz'

@@ -24,12 +24,6 @@ document.addEventListener('DOMContentLoaded', () => {
             cedulaInput.setAttribute('aria-invalid', 'false');
             return;
         }
-        if (value === 'SuperAdminFarmaLuz') {
-            cedulaFeedback.textContent = 'Cuenta de superadministrador.';
-            cedulaFeedback.className = 'field-feedback is-valid';
-            cedulaInput.setAttribute('aria-invalid', 'false');
-            return;
-        }
         const valid = /^\d{7,8}$/.test(value);
         cedulaFeedback.textContent = valid
             ? 'Cédula válida.'

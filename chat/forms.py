@@ -5,7 +5,6 @@ from django import forms
 from django.contrib.auth.hashers import check_password
 from django.utils import timezone
 
-from .constants import SUPERADMIN_CEDULA
 from .models import Clientes
 
 
@@ -38,7 +37,7 @@ class LoginForm(forms.Form):
 
     def clean_cedula(self):
         cedula = self.cleaned_data['cedula'].strip()
-        if cedula != SUPERADMIN_CEDULA and not re.fullmatch(r'[0-9]{7,8}', cedula):
+        if not re.fullmatch(r'[0-9]{7,8}', cedula):
             raise forms.ValidationError('La cédula debe contener entre 7 y 8 dígitos.')
         return cedula
 
@@ -77,13 +76,17 @@ class RegistrationForm(forms.Form):
     def clean_cedula(self):
         cedula = self.cleaned_data['cedula']
         if Clientes.objects.filter(cedula=cedula).exists():
-            raise forms.ValidationError('Esta cédula no está disponible para el registro.')
+            raise forms.ValidationError(
+                'No fue posible completar el registro con los datos proporcionados.'
+            )
         return cedula
 
     def clean_correo(self):
         correo = self.cleaned_data['correo'].strip()
         if Clientes.objects.filter(correo__iexact=correo).exists():
-            raise forms.ValidationError('Este correo electrónico ya está registrado.')
+            raise forms.ValidationError(
+                'No fue posible completar el registro con los datos proporcionados.'
+            )
         return correo
 
     def clean_fecha_nacimiento(self):
@@ -107,6 +110,27 @@ class RegistrationForm(forms.Form):
 class PasswordResetRequestForm(forms.Form):
     correo = forms.EmailField()
     captcha = CaptchaField(label='Verificación de seguridad')
+
+
+class PasswordResetConfirmForm(forms.Form):
+    reset_token = forms.CharField(max_length=128, strip=True, widget=forms.HiddenInput)
+    new_password1 = forms.CharField(strip=False, widget=forms.PasswordInput)
+    new_password2 = forms.CharField(strip=False, widget=forms.PasswordInput)
+
+    def clean_new_password1(self):
+        return validate_strong_password(self.cleaned_data['new_password1'])
+
+    def clean(self):
+        cleaned_data = super().clean()
+        password = cleaned_data.get('new_password1')
+        confirmation = cleaned_data.get('new_password2')
+        if password and confirmation and password != confirmation:
+            self.add_error('new_password2', 'Las contraseñas no coinciden.')
+        return cleaned_data
+
+
+class ChatMessageForm(forms.Form):
+    message = forms.CharField(max_length=2000, strip=True)
 
 
 class SuperadminPasswordChangeForm(forms.Form):

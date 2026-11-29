@@ -16,14 +16,14 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import path, include
-from simple_chatbot.views import SimpleChatbot
 from django.shortcuts import redirect
+from chat.views import chatbot_api
 
 urlpatterns = [
     path('secret-admin/', admin.site.urls), #url predeterminada cambiada 
     path('captcha/', include('captcha.urls')),
     path('chat/', include(('chat.urls', 'chat'), namespace='chat')),  # Login, chat y panel admin
-    path('api/chatbot/', SimpleChatbot.as_view()),  # API del chatbot
+    path('api/chatbot/', chatbot_api, name='chatbot_api'),
     path('', lambda request: redirect('/chat/acceso/', permanent=False)),
     path('accounts/', include('django.contrib.auth.urls')), #Urls de django predeterminadas para recuperacion de contraseña
 ]

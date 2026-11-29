@@ -9,6 +9,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const heartbeatMilliseconds = 10 * 1000;
     const logoutUrl = config.dataset.logoutUrl;
     const renewUrl = config.dataset.renewUrl;
+    const loginUrl = config.dataset.loginUrl;
     const csrfToken = document.querySelector('[name=csrfmiddlewaretoken]')?.value;
     const storedLastActivity = Number(config.dataset.lastActivity) * 1000;
     let lastActivity = Number.isFinite(storedLastActivity) && storedLastActivity > 0
@@ -29,8 +30,22 @@ document.addEventListener('DOMContentLoaded', () => {
         window.clearInterval(countdownTimer);
     }
 
-    function logout() {
-        window.location.assign(`${logoutUrl}?expired=1`);
+    async function logout() {
+        try {
+            await fetch(logoutUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                    'X-CSRFToken': csrfToken,
+                },
+                body: 'expired=1',
+                credentials: 'same-origin',
+            });
+        } catch (error) {
+            console.error('No se pudo cerrar la sesión mediante POST.', error);
+        } finally {
+            window.location.assign(`${loginUrl}?expired=1`);
+        }
     }
 
     function showWarning() {

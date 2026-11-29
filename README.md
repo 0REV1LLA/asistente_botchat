@@ -4,33 +4,33 @@ Sistema Django para registro de pacientes, acceso, chat con Lucy y panel de supe
 
 ## Requisitos
 
-- Python 3.11
-- Un entorno virtual
-- Para el modo por defecto, SQLite
-- Para usar la base original, MySQL y `mysqlclient`
+- Python 3.12 (mismo runtime configurado en Vercel)
+- Un entorno virtual para desarrollo
+- SQLite en local o PostgreSQL/Supabase en producción
 
-## Instalación rápida
+## Instalación local
 
-1. Crear y activar el entorno virtual.
-2. Instalar dependencias:
+1. Crear y activar un entorno virtual.
+2. Copiar `.env.example` a `.env` y establecer un `SECRET_KEY` local.
+3. Instalar dependencias:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-3. Copiar el archivo de entorno:
-
-```bash
-copy .env.example .env
-```
-
-4. Ejecutar migraciones:
+4. Crear tablas y ejecutar migraciones:
 
 ```bash
 python manage.py migrate
 ```
 
-5. Levantar el servidor:
+5. Si necesitas el panel de superadministración, configura `FARMALUZ_SUPERADMIN_CEDULA` y `FARMALUZ_SUPERADMIN_PASSWORD` en `.env` y ejecuta:
+
+```bash
+python manage.py createsuperadmin
+```
+
+6. Levantar el servidor:
 
 ```bash
 python manage.py runserver
@@ -39,50 +39,49 @@ python manage.py runserver
 Abrir `http://127.0.0.1:8000/`.
 La ruta raíz redirige al acceso.
 
-## Cuentas de prueba
-
-La migración inicial crea cuentas de demostración:
-
-- Superadmin: `admin`
-- Cliente demo: `12345678`
-
 ## Base de datos
 
-Por defecto el proyecto usa SQLite para que puedas probarlo en otra PC sin depender de MySQL.
+En local, `.env.example` configura SQLite. En producción, configura `DATABASE_URL` con la cadena PostgreSQL de Supabase. También se aceptan las variables `POSTGRES_HOST`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_NAME` y `POSTGRES_PORT`.
 
-Si quieres usar MySQL, configura estas variables en `.env`:
+No se incluye una cuenta de demostración ni se crea un superadministrador durante el inicio de sesión.
 
-```env
-DB_ENGINE=django.db.backends.mysql
-DB_NAME=base_de_datos
-DB_USER=root
-DB_PASSWORD=
-DB_HOST=localhost
-DB_PORT=3306
-```
+## Despliegue en Vercel
 
-## Notas
+`vercel.json` usa Python 3.12 y ejecuta `vercel-start.sh`, que instala `requirements.txt`, aplica migraciones, crea el superadministrador solo cuando se configuran sus variables de entorno y recolecta los estáticos.
 
-- El panel de superadmin muestra los chats por conversación.
-- Si no existen tablas de catálogo de productos en la base activa, el bot responde sin romper la aplicación.
-- `db.sqlite3` y `.env` quedan fuera del repositorio.
-- Usa tu propio entorno de Python; el proyecto no depende de una carpeta `.venv` versionada aquí.
-
-## Recuperación de contraseña en Vercel
-
-En Vercel, agrega estas variables en **Settings > Environment Variables** y vuelve a desplegar:
+Configura en Vercel, como mínimo:
 
 ```env
-SECRET_KEY=una-clave-larga-y-aleatoria
+SECRET_KEY=<clave-larga-aleatoria>
 DEBUG=False
-PUBLIC_URL=https://asistente-botchat.vercel.app
+DATABASE_URL=<cadena-postgresql-de-supabase>
+ALLOWED_HOSTS=<dominio-de-produccion>
+CSRF_TRUSTED_ORIGINS=https://<dominio-de-produccion>
+PUBLIC_URL=https://<dominio-de-produccion>
+FARMALUZ_SUPERADMIN_CEDULA=<identificador-del-superadmin>
+FARMALUZ_SUPERADMIN_PASSWORD=<contraseña-segura>
 EMAIL_HOST=smtp.gmail.com
 EMAIL_PORT=587
 EMAIL_USE_TLS=True
 EMAIL_USE_SSL=False
-EMAIL_HOST_USER=tu-cuenta@gmail.com
-EMAIL_HOST_PASSWORD=tu-contraseña-de-aplicación-de-16-caracteres
-DEFAULT_FROM_EMAIL=tu-cuenta@gmail.com
+EMAIL_HOST_USER=<cuenta-smtp>
+EMAIL_HOST_PASSWORD=<contraseña-de-aplicacion-smtp>
+DEFAULT_FROM_EMAIL=<remitente>
 ```
 
-Para Gmail, `EMAIL_HOST_PASSWORD` debe ser una contraseña de aplicación, no la contraseña normal de la cuenta. No guardes estas variables en Git. Si la contraseña SMTP que estaba escrita en el código fue real, revócala y genera una nueva antes de configurar Vercel.
+En Gmail, `EMAIL_HOST_PASSWORD` debe ser una contraseña de aplicación. No guardes credenciales en Git. Antes del primer despliegue con migraciones habilitadas, haz una copia de seguridad de Supabase y revisa `django_migrations` y las columnas reales. Si las tablas existentes ya representan el estado hasta `chat.0008`, registra ese estado una sola vez antes del despliegue:
+
+```bash
+python manage.py migrate chat 0008 --fake
+python manage.py migrate
+```
+
+No uses `--fake` si la base está vacía o le faltan cambios históricos: en esos casos ejecuta solo `python manage.py migrate` para que se apliquen. Las tablas de catálogo `productos`, `almacen` y categorías siguen enlazadas al esquema existente.
+
+## Seguridad y recuperación de contraseña
+
+Las recuperaciones usan tokens de un solo uso, almacenados como SHA-256 y válidos durante 15 minutos. El cliente necesita JavaScript para extraer el token del fragmento del enlace y enviarlo en el POST protegido por CSRF. Las credenciales y los tokens no se escriben en los logs.
+
+El panel administrativo valida el rol en la base de datos. Para crear o actualizar ese rol, configura las variables `FARMALUZ_SUPERADMIN_*` y ejecuta `python manage.py createsuperadmin`.
+
+Los archivos `.env` y la base de datos local no deben subirse al repositorio.

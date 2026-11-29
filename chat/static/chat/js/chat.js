@@ -1,12 +1,3 @@
-function escapeHtml(value) {
-    return String(value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-}
-
 function formatMessageTime(date = new Date()) {
     const hours = date.getHours();
     const hour12 = hours % 12 || 12;
@@ -20,10 +11,16 @@ function createMessageElement(text, sender, time = '', id = null) {
     if (id !== null) {
         div.dataset.messageId = String(id);
     }
-    div.innerHTML = `
-        <div class="text">${escapeHtml(text).replace(/\n/g, '<br>')}</div>
-        ${time ? `<span class="msg-time">${escapeHtml(time)}</span>` : ''}
-    `;
+    const textElement = document.createElement('div');
+    textElement.className = 'text';
+    textElement.textContent = text;
+    div.appendChild(textElement);
+    if (time) {
+        const timeElement = document.createElement('span');
+        timeElement.className = 'msg-time';
+        timeElement.textContent = time;
+        div.appendChild(timeElement);
+    }
     return div;
 }
 
@@ -42,7 +39,7 @@ let loadingOlderHistory = false;
 function loadHistory() {
     const historyElement = document.getElementById('chat-history-data');
     const messages = document.getElementById('messages');
-    messages.innerHTML = '';
+    messages.replaceChildren();
 
     if (!historyElement) {
         return;
@@ -70,7 +67,9 @@ async function loadOlderHistory() {
 
     loadingOlderHistory = true;
     try {
-        const response = await fetch(`${historyUrl}?before_id=${encodeURIComponent(beforeId)}`);
+        const response = await fetch(`${historyUrl}?before_id=${encodeURIComponent(beforeId)}`, {
+            credentials: 'same-origin',
+        });
         if (!response.ok) {
             throw new Error('No se pudo cargar el historial anterior.');
         }
@@ -184,7 +183,9 @@ async function sendMessage() {
 
     const typingDiv = document.createElement('div');
     typingDiv.className = 'typing';
-    typingDiv.innerHTML = '<span></span><span></span><span></span>';
+    for (let index = 0; index < 3; index += 1) {
+        typingDiv.appendChild(document.createElement('span'));
+    }
     const messagesDiv = document.getElementById('messages');
     messagesDiv.appendChild(typingDiv);
     messagesDiv.scrollTop = messagesDiv.scrollHeight;
@@ -197,6 +198,7 @@ async function sendMessage() {
                 'Content-Type': 'application/json',
                 'X-CSRFToken': getCookie('csrftoken')
             },
+            credentials: 'same-origin',
             body: JSON.stringify({ mensaje: message })
         });
 
@@ -217,7 +219,7 @@ async function sendMessage() {
     } catch (error) {
         typingDiv.remove();
         console.error('Error:', error);
-        renderMessage('Error de conexión: ' + error.message, 'bot');
+        renderMessage('No fue posible conectar con el servidor. Inténtalo nuevamente.', 'bot');
     }
 }
 
@@ -254,9 +256,12 @@ function initChat() {
         toggleBtn.addEventListener('click', function() {
             const isOpen = commandPanel.classList.toggle('open');
             toggleBtn.setAttribute('aria-expanded', isOpen);
-            toggleBtn.innerHTML = isOpen
-                ? '<i class="fa-solid fa-xmark"></i> Cerrar comandos'
-                : '<i class="fa-solid fa-bars"></i> Comandos rápidos';
+            const icon = document.createElement('i');
+            icon.className = isOpen ? 'fa-solid fa-xmark' : 'fa-solid fa-bars';
+            toggleBtn.replaceChildren(
+                icon,
+                document.createTextNode(isOpen ? ' Cerrar comandos' : ' Comandos rápidos'),
+            );
         });
     }
 
@@ -280,7 +285,7 @@ function initChat() {
                 acceptText: 'Cerrar sesión',
             }).then((confirmed) => {
                 if (confirmed) {
-                    window.location.href = logoutLink.href;
+                    logoutLink.closest('form')?.submit();
                 }
             });
         });

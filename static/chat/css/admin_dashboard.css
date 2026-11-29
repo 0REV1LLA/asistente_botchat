@@ -29,6 +29,15 @@ body {
         linear-gradient(180deg, #f7f9fc 0%, #eef2f7 100%);
 }
 
+body.sidebar-open {
+    overflow: hidden;
+}
+
+.logout-form {
+    display: inline-flex;
+    margin: 0;
+}
+
 .dashboard-shell {
     min-height: 100vh;
     height: 100dvh;
@@ -297,6 +306,11 @@ body {
     border: 1px solid transparent;
 }
 
+button.block-toggle {
+    font: inherit;
+    cursor: pointer;
+}
+
 .block-toggle.active {
     color: #0f6f4b;
     background: var(--green-soft);
@@ -304,6 +318,19 @@ body {
 }
 
 .block-toggle.blocked {
+    color: #b42318;
+    background: #ffe7e7;
+    border-color: rgba(180, 35, 24, 0.16);
+}
+
+.conversation-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.block-toggle.delete-chat {
     color: #b42318;
     background: #ffe7e7;
     border-color: rgba(180, 35, 24, 0.16);
@@ -469,7 +496,7 @@ body {
 }
 
 .message-text {
-    white-space: normal;
+    white-space: pre-wrap;
     word-break: break-word;
 }
 

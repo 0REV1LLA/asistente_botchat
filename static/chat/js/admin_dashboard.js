@@ -1,16 +1,3 @@
-function escapeHtml(value) {
-    return String(value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-}
-
-function formatMessage(text) {
-    return escapeHtml(text).replace(/\n/g, '<br>');
-}
-
 function bubbleClassFor(message) {
     return message.bubble_class || (message.sender === 'bot' ? 'superadmin' : 'client');
 }
@@ -176,9 +163,11 @@ function initSidebar() {
         if (sidebar) {
             sidebar.classList.add('open');
             if (overlay) overlay.classList.add('active');
-            document.body.style.overflow = 'hidden';
+            document.body.classList.add('sidebar-open');
             if (toggleBtn) {
-                toggleBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+                const icon = document.createElement('i');
+                icon.className = 'fa-solid fa-xmark';
+                toggleBtn.replaceChildren(icon);
                 toggleBtn.setAttribute('aria-label', 'Cerrar lista de chats');
             }
             if (contentPanel) {
@@ -191,9 +180,11 @@ function initSidebar() {
         if (sidebar) {
             sidebar.classList.remove('open');
             if (overlay) overlay.classList.remove('active');
-            document.body.style.overflow = '';
+            document.body.classList.remove('sidebar-open');
             if (toggleBtn) {
-                toggleBtn.innerHTML = '<i class="fa-solid fa-bars"></i>';
+                const icon = document.createElement('i');
+                icon.className = 'fa-solid fa-bars';
+                toggleBtn.replaceChildren(icon);
                 toggleBtn.setAttribute('aria-label', 'Abrir lista de chats');
             }
             if (contentPanel) {
@@ -273,7 +264,7 @@ function scrollThreadToBottom(smooth = true) {
     function renderMessages(conversation, preserveScrollPosition = false) {
         const previousHeight = threadMessages.scrollHeight;
         const previousTop = threadMessages.scrollTop;
-        threadMessages.innerHTML = '';
+        threadMessages.replaceChildren();
 
         conversation.messages.forEach((message) => {
             const bubble = document.createElement('article');
@@ -284,11 +275,16 @@ function scrollThreadToBottom(smooth = true) {
 
             const labelText = (bubbleClassFor(message) === 'client') ? 'Cliente' : (message.sender_label || '');
 
-            bubble.innerHTML = `
-                <div class="message-label">${escapeHtml(labelText)}</div>
-                <div class="message-text">${formatMessage(message.text)}</div>
-                <span class="msg-time">${escapeHtml(message.time)}</span>
-            `;
+            const label = document.createElement('div');
+            label.className = 'message-label';
+            label.textContent = labelText;
+            const text = document.createElement('div');
+            text.className = 'message-text';
+            text.textContent = message.text;
+            const time = document.createElement('span');
+            time.className = 'msg-time';
+            time.textContent = message.time || '';
+            bubble.append(label, text, time);
 
             threadMessages.appendChild(bubble);
         });
@@ -349,12 +345,14 @@ function scrollThreadToBottom(smooth = true) {
             if (conversation.messages_loading) {
                 return;
             }
-            threadMessages.innerHTML = '';
+            threadMessages.replaceChildren();
             conversation.messages_loading = true;
             try {
                 const historyUrl = threadMessages.dataset.historyUrl;
                 const query = new URLSearchParams({ conversation_key: conversationKey });
-                const response = await fetch(`${historyUrl}?${query.toString()}`);
+                const response = await fetch(`${historyUrl}?${query.toString()}`, {
+                    credentials: 'same-origin',
+                });
                 if (!response.ok) {
                     throw new Error('No se pudo cargar el historial de la conversación.');
                 }
@@ -394,7 +392,9 @@ function scrollThreadToBottom(smooth = true) {
                 conversation_key: conversation.conversation_key,
                 before_id: beforeId,
             });
-            const response = await fetch(`${historyUrl}?${query.toString()}`);
+            const response = await fetch(`${historyUrl}?${query.toString()}`, {
+                credentials: 'same-origin',
+            });
             if (!response.ok) {
                 throw new Error('No se pudo cargar el historial anterior.');
             }
@@ -426,7 +426,7 @@ if (logoutLink) {
             acceptText: 'Cerrar sesión',
         }).then((confirmed) => {
             if (confirmed) {
-                window.location.href = logoutLink.href;
+                logoutLink.closest('form')?.submit();
             }
         });
     });
@@ -450,7 +450,7 @@ document.querySelectorAll('[data-password-close]').forEach((button) => {
 });
 
 if (!conversations.length) {
-    conversationList.innerHTML = '';
+    conversationList.replaceChildren();
     emptyState.hidden = false;
     chatThread.hidden = true;
     return;
@@ -459,31 +459,61 @@ if (!conversations.length) {
     // ============================================
     // RENDERIZAR CONVERSACIONES CON BOTÓN BORRAR
     // ============================================
-    conversationList.innerHTML = conversations.map((conversation, index) => {
-        // 👇 ASEGURAR QUE TENGA UN ID VÁLIDO
+    const conversationFragment = document.createDocumentFragment();
+    conversations.forEach((conversation, index) => {
         const clientId = conversation.cliente_id || 0;
-        return `
-        <div class="conversation-item-wrap">
-            <button type="button" class="conversation-item ${index === 0 ? 'active' : ''}" data-conversation-key="${escapeHtml(conversation.conversation_key)}">
-                <div class="avatar">${escapeHtml(conversation.avatar || conversation.initials || 'CL')}</div>
-                <div>
-                    <div class="conversation-title">
-                        <h3>${escapeHtml(conversation.client_name)}</h3>
-                        <span class="conversation-time">${escapeHtml(conversation.last_time)}</span>
-                    </div>
-                    <p class="conversation-preview">${escapeHtml(conversation.last_message)}</p>
-                </div>
-            </button>
-            <div style="display: flex; gap: 4px; align-items: center; flex-shrink: 0;">
-                <a class="block-toggle ${conversation.bloqueado ? 'blocked' : 'active'} js-block-toggle" href="/chat/bloquear/${clientId}/" data-client-id="${clientId}">
-                    <i class="fa-solid ${conversation.bloqueado ? 'fa-unlock' : 'fa-lock'}"></i>
-                </a>
-                <a class="block-toggle delete-chat js-delete-chat" href="#" data-conversation-key="${escapeHtml(conversation.conversation_key)}" data-client-id="${clientId}" style="color: #b42318; background: #ffe7e7; border-color: rgba(180, 35, 24, 0.16);">
-                    <i class="fa-solid fa-trash-can"></i>
-                </a>
-            </div>
-        </div>
-    `}).join('');
+        const wrapper = document.createElement('div');
+        wrapper.className = 'conversation-item-wrap';
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `conversation-item${index === 0 ? ' active' : ''}`;
+        button.dataset.conversationKey = conversation.conversation_key;
+
+        const avatar = document.createElement('div');
+        avatar.className = 'avatar';
+        avatar.textContent = conversation.avatar || conversation.initials || 'CL';
+        const details = document.createElement('div');
+        const titleLine = document.createElement('div');
+        titleLine.className = 'conversation-title';
+        const name = document.createElement('h3');
+        name.textContent = conversation.client_name || '';
+        const time = document.createElement('span');
+        time.className = 'conversation-time';
+        time.textContent = conversation.last_time || '';
+        titleLine.append(name, time);
+        const preview = document.createElement('p');
+        preview.className = 'conversation-preview';
+        preview.textContent = conversation.last_message || '';
+        details.append(titleLine, preview);
+        button.append(avatar, details);
+
+        const actions = document.createElement('div');
+        actions.className = 'conversation-actions';
+        const blockLink = document.createElement('button');
+        blockLink.type = 'button';
+        blockLink.className = `block-toggle ${conversation.bloqueado ? 'blocked' : 'active'} js-block-toggle`;
+        blockLink.dataset.blockUrl = `/chat/bloquear/${encodeURIComponent(clientId)}/`;
+        blockLink.dataset.clientId = String(clientId);
+        blockLink.setAttribute('aria-label', conversation.bloqueado ? 'Desbloquear usuario' : 'Bloquear usuario');
+        const blockIcon = document.createElement('i');
+        blockIcon.className = `fa-solid ${conversation.bloqueado ? 'fa-unlock' : 'fa-lock'}`;
+        blockLink.appendChild(blockIcon);
+
+        const deleteLink = document.createElement('a');
+        deleteLink.className = 'block-toggle delete-chat js-delete-chat';
+        deleteLink.href = '#';
+        deleteLink.dataset.conversationKey = conversation.conversation_key;
+        deleteLink.dataset.clientId = String(clientId);
+        deleteLink.setAttribute('aria-label', 'Borrar conversación');
+        const deleteIcon = document.createElement('i');
+        deleteIcon.className = 'fa-solid fa-trash-can';
+        deleteLink.appendChild(deleteIcon);
+        actions.append(blockLink, deleteLink);
+        wrapper.append(button, actions);
+        conversationFragment.appendChild(wrapper);
+    });
+    conversationList.replaceChildren(conversationFragment);
 
     // ============================================
     // EVENTO PARA BLOQUEAR/DESBLOQUEAR (CON VALIDACIÓN)
@@ -510,7 +540,23 @@ if (!conversations.length) {
                 acceptText: isBlocked ? 'Desbloquear' : 'Bloquear',
             }).then((confirmed) => {
                 if (confirmed) {
-                    window.location.href = item.href;
+                    fetch(item.dataset.blockUrl, {
+                        method: 'POST',
+                        headers: {
+                            'X-CSRFToken': getCookie('csrftoken'),
+                        },
+                        credentials: 'same-origin',
+                    })
+                    .then(async (response) => {
+                        const data = await response.json();
+                        if (!response.ok || !data.success) {
+                            throw new Error('No fue posible actualizar el usuario.');
+                        }
+                        window.location.reload();
+                    })
+                    .catch(() => {
+                        alert('No fue posible actualizar el estado del usuario.');
+                    });
                 }
             });
         });
@@ -541,6 +587,7 @@ if (!conversations.length) {
                             'Content-Type': 'application/json',
                             'X-CSRFToken': getCookie('csrftoken')
                         },
+                        credentials: 'same-origin',
                         body: JSON.stringify({
                             conversation_key: conversationKey,
                             cliente_id: clientId

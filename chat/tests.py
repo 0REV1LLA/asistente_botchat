@@ -1,11 +1,16 @@
+import os
 import json
 import re
 from datetime import date, timedelta
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from captcha.models import CaptchaStore
 from django.contrib import admin
 from django.contrib.auth.hashers import check_password, make_password
+from django.core.management import call_command
+from django.test import Client
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -16,6 +21,7 @@ from .models import (
     Categorias,
     ChatMessage,
     Clientes,
+    PasswordResetToken,
     Productos,
 )
 from .forms import latest_eligible_birth_date
@@ -30,12 +36,13 @@ def captcha_response():
 class SuperadminLoginTests(TestCase):
     def test_superadmin_login_requires_password_and_captcha(self):
         Clientes.objects.create(
-            cedula='SuperAdminFarmaLuz',
+            cedula='99999998',
             password=make_password('Old-SuperAdmin-Password-1'),
+            role=Clientes.Role.SUPERADMIN,
         )
 
         response = self.client.post(reverse('chat:login'), {
-            'cedula': 'SuperAdminFarmaLuz',
+            'cedula': '99999998',
             'password': 'Old-SuperAdmin-Password-1',
             **captcha_response(),
         })
@@ -44,11 +51,74 @@ class SuperadminLoginTests(TestCase):
         self.assertRedirects(response, reverse('chat:admin_dashboard'))
         self.assertTrue(BitacoraSuperadmin.objects.filter(
             action_type=BitacoraSuperadmin.Action.LOGIN,
-            superadmin_cedula='SuperAdminFarmaLuz',
+            superadmin_cedula='99999998',
         ).exists())
+        self.assertNotIn('cliente_cedula', self.client.session)
+        self.assertNotIn('cliente_summary', self.client.session)
+
+    def test_createsuperadmin_uses_environment_credentials(self):
+        output = StringIO()
+        env = {
+            'FARMALUZ_SUPERADMIN_CEDULA': '99999998',
+            'FARMALUZ_SUPERADMIN_PASSWORD': 'StrongAdminPassword123!',
+            'FARMALUZ_SUPERADMIN_EMAIL': 'admin@farmaluz.example',
+        }
+        with patch.dict(os.environ, env):
+            call_command('createsuperadmin', stdout=output)
+
+        admin = Clientes.objects.get(cedula='99999998')
+        self.assertEqual(admin.role, Clientes.Role.SUPERADMIN)
+        self.assertTrue(check_password('StrongAdminPassword123!', admin.password))
+        self.assertNotIn('StrongAdminPassword123!', output.getvalue())
+
+    def test_login_does_not_create_an_unconfigured_superadmin(self):
+        response = self.client.post(reverse('chat:login'), {
+            'cedula': '99999997',
+            'password': 'Does-Not-Matter-1!',
+            **captcha_response(),
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Clientes.objects.filter(cedula='99999997').exists())
+
+    def test_superadmin_role_is_verified_from_database(self):
+        cliente = Clientes.objects.create(
+            cedula='99999998',
+            password=make_password('Old-SuperAdmin-Password-1'),
+        )
+        session = self.client.session
+        session['user_type'] = 'admin'
+        session['cliente_id'] = cliente.cliente_id
+        session.save()
+
+        response = self.client.get(reverse('chat:admin_dashboard'))
+
+        self.assertEqual(response.status_code, 302)
 
 
 class ClienteRegistrationTests(TestCase):
+    def test_registration_handles_duplicate_cedula_without_server_error(self):
+        Clientes.objects.create(cedula='12345678', correo='existing@correo.com')
+
+        response = self.client.post(reverse('chat:registro'), {
+            'nombre': 'Ana',
+            'apellido': 'Pérez',
+            'cedula': '12345678',
+            'correo': 'ana@correo.com',
+            'patologia': 'diabetes',
+            'genero': 'mujer',
+            'direccion': 'Calle 1',
+            'n_telefono': '04121234567',
+            'fecha_nacimiento': '2000-01-15',
+            'password': 'StrongRegistrationPassword123!',
+            'confirm_password': 'StrongRegistrationPassword123!',
+            'accept_terms': 'on',
+            **captcha_response(),
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Clientes.objects.filter(cedula='12345678').count(), 1)
+
     def test_registration_saves_birth_date_and_phone(self):
         response = self.client.post(reverse('chat:registro'), {
             'nombre': 'Ana',
@@ -126,13 +196,13 @@ class ClienteRegistrationTests(TestCase):
 class SuperadminPasswordChangeTests(TestCase):
     def setUp(self):
         self.cliente = Clientes.objects.create(
-            cedula='SuperAdminFarmaLuz',
+            cedula='99999998',
             password=make_password('Old-SuperAdmin-Password-1'),
+            role=Clientes.Role.SUPERADMIN,
         )
         session = self.client.session
         session['user_type'] = 'admin'
         session['cliente_id'] = self.cliente.cliente_id
-        session['cliente_cedula'] = self.cliente.cedula
         session['last_activity'] = timezone.now().timestamp()
         session.save()
 
@@ -197,11 +267,13 @@ class SuperadminPasswordChangeTests(TestCase):
 
 class ManualPagesTests(TestCase):
     def setUp(self):
-        admin = Clientes.objects.create(cedula='SuperAdminFarmaLuz')
+        admin = Clientes.objects.create(
+            cedula='99999998',
+            role=Clientes.Role.SUPERADMIN,
+        )
         session = self.client.session
         session['user_type'] = 'admin'
         session['cliente_id'] = admin.cliente_id
-        session['cliente_cedula'] = admin.cedula
         session['last_activity'] = timezone.now().timestamp()
         session.save()
 
@@ -217,8 +289,8 @@ class ManualPagesTests(TestCase):
         self.assertContains(response, 'Manual de usuario')
         self.assertContains(response, reverse('chat:manual_sistema'))
         self.assertContains(response, reverse('chat:manual_usuario'))
-        self.assertContains(response, 'chat/css/admin_dashboard.css?v=2')
-        self.assertContains(response, 'chat/js/admin_dashboard.js?v=2')
+        self.assertContains(response, 'chat/css/admin_dashboard.css?v=3')
+        self.assertContains(response, 'chat/js/admin_dashboard.js?v=3')
         self.assertNotRegex(content, r'\sstyle\s*=')
         self.assertNotRegex(
             content,
@@ -275,7 +347,6 @@ class ManualPagesTests(TestCase):
         session = self.client.session
         session['user_type'] = 'client'
         session['cliente_id'] = client.cliente_id
-        session['cliente_cedula'] = client.cedula
         session.save()
 
         self.assertEqual(
@@ -291,8 +362,9 @@ class ManualPagesTests(TestCase):
 class SuperadminAuditTests(TestCase):
     def setUp(self):
         self.admin = Clientes.objects.create(
-            cedula='SuperAdminFarmaLuz',
+            cedula='99999998',
             password=make_password('Admin-Password-1!'),
+            role=Clientes.Role.SUPERADMIN,
         )
         self.cliente = Clientes.objects.create(
             cedula='12345678',
@@ -303,20 +375,21 @@ class SuperadminAuditTests(TestCase):
         session = self.client.session
         session['user_type'] = 'admin'
         session['cliente_id'] = self.admin.cliente_id
-        session['cliente_cedula'] = self.admin.cedula
         session['last_activity'] = timezone.now().timestamp()
         session.save()
 
     def test_blocking_chat_hide_and_logout_are_audited(self):
-        self.client.get(reverse('chat:toggle_bloqueo_cliente', args=[self.cliente.cliente_id]))
-        self.client.get(reverse('chat:toggle_bloqueo_cliente', args=[self.cliente.cliente_id]))
+        monitor_response = self.client.get(reverse('chat:admin_dashboard'))
+        self.client.post(reverse('chat:toggle_bloqueo_cliente', args=[self.cliente.cliente_id]))
+        self.client.post(reverse('chat:toggle_bloqueo_cliente', args=[self.cliente.cliente_id]))
         hide_response = self.client.post(
             reverse('chat:borrar_conversacion'),
             data=json.dumps({'conversation_key': self.cliente.cedula}),
             content_type='application/json',
         )
-        logout_response = self.client.get(reverse('chat:logout'))
+        logout_response = self.client.post(reverse('chat:logout'))
 
+        self.assertEqual(monitor_response.status_code, 200)
         self.assertEqual(hide_response.status_code, 200)
         self.assertEqual(logout_response.status_code, 302)
         self.assertEqual(
@@ -334,13 +407,17 @@ class SuperadminAuditTests(TestCase):
         chat_audit = BitacoraSuperadmin.objects.get(
             action_type=BitacoraSuperadmin.Action.HIDE_CHAT,
         )
-        self.assertIn(self.cliente.cedula, chat_audit.detail)
+        self.assertIn('referencia', chat_audit.detail)
         self.assertIsNotNone(chat_audit.created_at)
         self.assertTrue(
             BitacoraSuperadmin.objects.filter(
                 action_type=BitacoraSuperadmin.Action.LOGOUT,
             ).exists()
         )
+        monitoring_audit = BitacoraSuperadmin.objects.get(
+            action_type=BitacoraSuperadmin.Action.VIEW_MONITORING,
+        )
+        self.assertEqual(monitoring_audit.ip_address, '127.0.0.1')
 
 
 class ChatHistoryPaginationTests(TestCase):
@@ -365,7 +442,6 @@ class ChatHistoryPaginationTests(TestCase):
         session = self.client.session
         session['user_type'] = 'client'
         session['cliente_id'] = self.cliente.cliente_id
-        session['cliente_cedula'] = self.cliente.cedula
         session['conversation_key'] = self.conversation_key
         session.save()
 
@@ -380,7 +456,7 @@ class ChatHistoryPaginationTests(TestCase):
             ('productos', 'Ver y filtrar productos por categoría, compuesto u otros atributos'),
             response.context['quick_commands'],
         )
-        self.assertContains(response, 'chat/js/chat.js?v=3')
+        self.assertContains(response, 'chat/js/chat.js?v=4')
 
         oldest_initial_id = response.context['chat_history'][0]['id']
         older_response = self.client.get(
@@ -416,13 +492,13 @@ class ChatHistoryPaginationTests(TestCase):
 
     def test_admin_dashboard_loads_only_the_latest_history_page(self):
         admin = Clientes.objects.create(
-            cedula='SuperAdminFarmaLuz',
+            cedula='99999998',
             password=make_password('Admin-Password-1!'),
+            role=Clientes.Role.SUPERADMIN,
         )
         session = self.client.session
         session['user_type'] = 'admin'
         session['cliente_id'] = admin.cliente_id
-        session['cliente_cedula'] = admin.cedula
         session.save()
 
         response = self.client.get(reverse('chat:admin_dashboard'))
@@ -713,14 +789,14 @@ class PasswordResetConfirmationTests(TestCase):
             correo='ana@correo.com',
             password=make_password('Old-Registration-Password-1!'),
         )
-        from django.utils.encoding import force_bytes
-        from django.utils.http import urlsafe_base64_encode
-        from .views import _build_reset_signature
+        from .views import _hash_reset_token
 
-        uidb64 = urlsafe_base64_encode(force_bytes(cliente.cliente_id))
-        signed_token = _build_reset_signature(uidb64, 'reset-token')
-        email_token = urlsafe_base64_encode(force_bytes(signed_token))
-        confirm_url = reverse('chat:password_reset_confirm', kwargs={'signed_token': email_token})
+        plain_token = 'one-time-reset-token'
+        reset_token = PasswordResetToken.objects.create(
+            cliente=cliente,
+            token_hash=_hash_reset_token(plain_token),
+        )
+        confirm_url = reverse('chat:password_reset_confirm')
         confirm_page = self.client.get(confirm_url)
         self.assertEqual(confirm_page.status_code, 200)
         self.assertEqual(
@@ -733,6 +809,7 @@ class PasswordResetConfirmationTests(TestCase):
         response = self.client.post(
             confirm_url,
             {
+                'reset_token': plain_token,
                 'new_password1': 'Reset-Registration-Password-2!',
                 'new_password2': 'Reset-Registration-Password-2!',
             },
@@ -747,12 +824,50 @@ class PasswordResetConfirmationTests(TestCase):
         self.assertContains(login_response, 'Tu contraseña se actualizó correctamente.')
         cliente.refresh_from_db()
         self.assertTrue(check_password('Reset-Registration-Password-2!', cliente.password))
+        reset_token.refresh_from_db()
+        self.assertIsNotNone(reset_token.used_at)
+
+        second_attempt = self.client.post(confirm_url, {
+            'reset_token': plain_token,
+            'new_password1': 'Another-Password-Changed-3!',
+            'new_password2': 'Another-Password-Changed-3!',
+        })
+        self.assertEqual(second_attempt.status_code, 400)
+        cliente.refresh_from_db()
+        self.assertTrue(check_password('Reset-Registration-Password-2!', cliente.password))
+
+    def test_password_reset_token_expires_after_fifteen_minutes(self):
+        from .views import _hash_reset_token
+
+        cliente = Clientes.objects.create(cedula='12345678')
+        plain_token = 'expired-reset-token'
+        PasswordResetToken.objects.create(
+            cliente=cliente,
+            token_hash=_hash_reset_token(plain_token),
+        )
+        PasswordResetToken.objects.filter(
+            token_hash=_hash_reset_token(plain_token),
+        ).update(created_at=timezone.now() - timedelta(minutes=16))
+
+        response = self.client.post(reverse('chat:password_reset_confirm'), {
+            'reset_token': plain_token,
+            'new_password1': 'Reset-Registration-Password-2!',
+            'new_password2': 'Reset-Registration-Password-2!',
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(check_password(
+            'Reset-Registration-Password-2!',
+            Clientes.objects.get(pk=cliente.pk).password,
+        ))
 
 
 class SessionTimeoutTests(TestCase):
     def test_user_can_explicitly_renew_session_during_warning_grace_period(self):
+        cliente = Clientes.objects.create(cedula='12345678')
         session = self.client.session
         session['user_type'] = 'client'
+        session['cliente_id'] = cliente.cliente_id
         session['last_activity'] = timezone.now().timestamp() - 481
         session.save()
 
@@ -767,7 +882,6 @@ class SessionTimeoutTests(TestCase):
         session = self.client.session
         session['user_type'] = 'client'
         session['cliente_id'] = cliente.cliente_id
-        session['cliente_cedula'] = cliente.cedula
         session['last_activity'] = timezone.now().timestamp() - 520
         session.save()
 
@@ -778,13 +892,13 @@ class SessionTimeoutTests(TestCase):
 
     def test_expired_superadmin_session_is_audited(self):
         admin = Clientes.objects.create(
-            cedula='SuperAdminFarmaLuz',
+            cedula='99999998',
             password=make_password('Admin-Password-1!'),
+            role=Clientes.Role.SUPERADMIN,
         )
         session = self.client.session
         session['user_type'] = 'admin'
         session['cliente_id'] = admin.cliente_id
-        session['cliente_cedula'] = admin.cedula
         session['last_activity'] = timezone.now().timestamp() - 520
         session.save()
 
@@ -850,6 +964,87 @@ class AuthTemplateSecurityTests(TestCase):
 
 
 class ChatBlockTests(TestCase):
+    def test_chat_rate_limit_is_enforced_per_client_and_window(self):
+        cliente = Clientes.objects.create(cedula='99999999')
+        session = self.client.session
+        session['user_type'] = 'client'
+        session['cliente_id'] = cliente.cliente_id
+        session.save()
+
+        with patch('chat.views.CHAT_RATE_LIMIT_COUNT', 1):
+            first_response = self.client.post(
+                reverse('chat:enviar_mensaje'),
+                data=json.dumps({'mensaje': 'hola'}),
+                content_type='application/json',
+            )
+            limited_response = self.client.post(
+                reverse('chat:enviar_mensaje'),
+                data=json.dumps({'mensaje': 'hola'}),
+                content_type='application/json',
+            )
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(limited_response.status_code, 429)
+
+    def test_chat_message_limit_is_2000_characters(self):
+        cliente = Clientes.objects.create(cedula='99999999')
+        session = self.client.session
+        session['user_type'] = 'client'
+        session['cliente_id'] = cliente.cliente_id
+        session.save()
+
+        response = self.client.post(
+            reverse('chat:enviar_mensaje'),
+            data=json.dumps({'mensaje': 'a' * 2001}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ChatMessage.objects.count(), 0)
+
+    def test_chat_endpoints_reject_posts_without_csrf(self):
+        client = Client(enforce_csrf_checks=True)
+        cliente = Clientes.objects.create(cedula='99999999')
+        session = client.session
+        session['user_type'] = 'client'
+        session['cliente_id'] = cliente.cliente_id
+        session.save()
+        send_response = client.post(
+            reverse('chat:enviar_mensaje'),
+            data=json.dumps({'mensaje': 'hola'}),
+            content_type='application/json',
+        )
+        self.assertEqual(send_response.status_code, 403)
+        toggle_response = client.post(
+            reverse('chat:toggle_bloqueo_cliente', args=[cliente.cliente_id]),
+        )
+        self.assertEqual(toggle_response.status_code, 403)
+
+        client = Client(enforce_csrf_checks=True)
+        admin = Clientes.objects.create(
+            cedula='99999998',
+            role=Clientes.Role.SUPERADMIN,
+        )
+        session = client.session
+        session['user_type'] = 'admin'
+        session['cliente_id'] = admin.cliente_id
+        session.save()
+        hide_response = client.post(
+            reverse('chat:borrar_conversacion'),
+            data=json.dumps({'conversation_key': 'conversation-1'}),
+            content_type='application/json',
+        )
+        self.assertEqual(hide_response.status_code, 403)
+
+    def test_public_chatbot_api_requires_authenticated_client(self):
+        response = self.client.post(
+            reverse('chatbot_api'),
+            data=json.dumps({'message': 'hola'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 401)
+
     def test_blocked_client_cannot_send_messages(self):
         cliente = Clientes.objects.create(
             cedula='99999999',
@@ -863,7 +1058,6 @@ class ChatBlockTests(TestCase):
         session = self.client.session
         session['user_type'] = 'client'
         session['cliente_id'] = cliente.cliente_id
-        session['cliente_cedula'] = cliente.cedula
         session.save()
 
         response = self.client.post(

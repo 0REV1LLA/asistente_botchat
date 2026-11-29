@@ -16,6 +16,10 @@ class Proveedores(models.Model):
         db_table = 'proveedores'
 
 class Clientes(models.Model):
+    class Role(models.TextChoices):
+        CLIENT = 'client', 'Cliente'
+        SUPERADMIN = 'superadmin', 'Superadministrador'
+
     class Genero(models.TextChoices):
         HOMBRE = 'hombre', 'Hombre'
         MUJER = 'mujer', 'Mujer'
@@ -40,6 +44,7 @@ class Clientes(models.Model):
     n_telefono = models.CharField(max_length=50, blank=True, null=True)
     fecha_nacimiento = models.DateField(blank=True, null=True)
     bloqueado = models.BooleanField(default=False)
+    role = models.CharField(max_length=16, choices=Role.choices, default=Role.CLIENT)
 
     def __str__(self):
         return self.cedula or "Cliente Desactivado"
@@ -77,7 +82,7 @@ class ChatMessage(models.Model):
 
 class ChatsOcultos(models.Model):
     """Modelo para guardar qué chats ha ocultado el SuperAdmin"""
-    superadmin_cedula = models.CharField(max_length=50)  # 'SuperAdminFarmaLuz'
+    superadmin_cedula = models.CharField(max_length=50)
     conversation_key = models.CharField(max_length=100)
     fecha_ocultado = models.DateTimeField(auto_now_add=True)
 
@@ -162,10 +167,13 @@ class BitacoraSuperadmin(models.Model):
         UNBLOCK = 'unblock', 'Desbloqueo de usuario'
         HIDE_CHAT = 'hide_chat', 'Ocultar conversación'
         PASSWORD_CHANGE = 'password_change', 'Cambio de contraseña'
+        VIEW_MONITORING = 'view_monitoring', 'Consulta de monitoreo'
+        VIEW_CONVERSATION = 'view_conversation', 'Consulta de conversación'
 
     superadmin_cedula = models.CharField(max_length=50)
     action_type = models.CharField(max_length=32, choices=Action.choices)
     detail = models.TextField()
+    ip_address = models.GenericIPAddressField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -174,6 +182,30 @@ class BitacoraSuperadmin(models.Model):
 
     def __str__(self):
         return f'{self.superadmin_cedula} - {self.get_action_type_display()} - {self.created_at}'
+
+
+class PasswordResetToken(models.Model):
+    cliente = models.ForeignKey(
+        Clientes,
+        on_delete=models.CASCADE,
+        related_name='password_reset_tokens',
+    )
+    token_hash = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    used_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        db_table = 'password_reset_tokens'
+        ordering = ['-created_at']
+
+
+class ChatRateLimit(models.Model):
+    key_hash = models.CharField(max_length=64, unique=True)
+    window_started_at = models.DateTimeField()
+    request_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = 'chat_rate_limits'
 
 
 class Almacen(models.Model):

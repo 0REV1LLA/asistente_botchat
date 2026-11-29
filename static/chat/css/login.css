@@ -247,15 +247,6 @@ h1 {
     pointer-events: none;
 }
 
-.input-wrap .lock2 {
-    position: absolute;
-    top: 27%;
-    left: 16px;
-    transform: translateY(-50%);
-    color: #8e99ad;
-    font-size: 16px;
-}
-
 .input-wrap.password-input-wrap {
     position: relative;
     display: flex;
@@ -520,14 +511,6 @@ body.confirm-open {
 }
 
 @media (max-width: 560px) {
-    .input-wrap .lock2 {
-        position: absolute;
-    top: 22%;
-    left: 16px;
-    transform: translateY(-50%);
-    color: #8e99ad;
-}
-
     .page-shell {
         padding: 14px;
         align-items: stretch;
@@ -608,6 +591,53 @@ body.confirm-open {
 
 .secondary-link i {
     margin-right: 6px;
+}
+
+.icon-success {
+    color: #22c55e;
+}
+
+.reset-done-copy .icon-success {
+    display: block;
+    margin-bottom: 10px;
+    font-size: 2rem;
+}
+
+.reset-done-copy p {
+    margin: 0 0 8px;
+}
+
+.reset-done-copy .reset-validity {
+    color: #6b7280;
+    font-size: 0.9rem;
+}
+
+.reset-done-link-wrap {
+    margin-top: 20px;
+    text-align: center;
+}
+
+.reset-complete-icon {
+    display: block;
+    margin-bottom: 10px;
+    color: #f59e0b;
+    font-size: 3rem;
+}
+
+.reset-complete-primary {
+    margin-bottom: 8px;
+}
+
+.reset-complete-secondary {
+    color: #6b7280;
+    font-size: 0.9rem;
+}
+
+.reset-complete-button {
+    display: inline-block;
+    padding: 12px 32px;
+    text-align: center;
+    text-decoration: none;
 }
 
 /* Ajuste para el botón de enviar como enlace */

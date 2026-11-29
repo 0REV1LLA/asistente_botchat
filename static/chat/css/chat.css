@@ -172,6 +172,17 @@ h1 {
     transition: transform 0.2s ease, background 0.2s ease;
 }
 
+.logout-form {
+    display: inline-flex;
+    margin: 0;
+}
+
+.logout-form .ghost-link {
+    border: 0;
+    font: inherit;
+    cursor: pointer;
+}
+
 .ghost-link:hover {
     transform: translateY(-1px);
     background: rgba(18, 183, 106, 0.14);
@@ -401,7 +412,7 @@ h1 {
     border-radius: 18px;
     line-height: 1.55;
     box-shadow: 0 10px 24px rgba(22, 32, 51, 0.06);
-    white-space: normal;
+    white-space: pre-wrap;
     word-break: break-word;
 }
 
