@@ -47,7 +47,7 @@ No se incluye una cuenta de demostración ni se crea un superadministrador duran
 
 ## Despliegue en Vercel
 
-`vercel.json` usa Python 3.12 y ejecuta `vercel-start.sh`, que instala `requirements.txt`, aplica migraciones, crea el superadministrador solo cuando se configuran sus variables de entorno y recolecta los estáticos.
+`vercel.json` usa Python 3.12 y ejecuta `vercel-start.sh`, que instala `requirements.txt`, aplica migraciones, crea el superadministrador solo cuando se configuran sus variables de entorno y recolecta los estáticos. El aprovisionamiento automático no altera una cuenta existente.
 
 Configura en Vercel, como mínimo:
 
@@ -82,6 +82,6 @@ No uses `--fake` si la base está vacía o le faltan cambios históricos: en eso
 
 Las recuperaciones usan tokens de un solo uso, almacenados como SHA-256 y válidos durante 15 minutos. El cliente necesita JavaScript para extraer el token del fragmento del enlace y enviarlo en el POST protegido por CSRF. Las credenciales y los tokens no se escriben en los logs.
 
-El panel administrativo valida el rol en la base de datos. Para crear o actualizar ese rol, configura las variables `FARMALUZ_SUPERADMIN_*` y ejecuta `python manage.py createsuperadmin`.
+El panel administrativo valida el rol en la base de datos. Si la cuenta todavía no existe, el primer inicio de sesión la aprovisiona únicamente cuando la cédula y contraseña coinciden con `FARMALUZ_SUPERADMIN_CEDULA` y `FARMALUZ_SUPERADMIN_PASSWORD`. La creación no modifica cuentas preexistentes ni sobrescribe cambios de contraseña del panel. Para sincronizar explícitamente una cuenta existente con las variables de entorno, ejecuta `python manage.py createsuperadmin` de forma manual; el despliegue usa `--create-only`.
 
 Los archivos `.env` y la base de datos local no deben subirse al repositorio.

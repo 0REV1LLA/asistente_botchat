@@ -72,6 +72,115 @@ class SuperadminLoginTests(TestCase):
         self.assertTrue(check_password('StrongAdminPassword123!', admin.password))
         self.assertNotIn('StrongAdminPassword123!', output.getvalue())
 
+    def test_createsuperadmin_create_only_leaves_existing_account_unchanged(self):
+        existing_password = make_password('ExistingClientPassword123!')
+        cliente = Clientes.objects.create(
+            cedula='99999998',
+            password=existing_password,
+            role=Clientes.Role.CLIENT,
+            bloqueado=True,
+        )
+        env = {
+            'FARMALUZ_SUPERADMIN_CEDULA': '99999998',
+            'FARMALUZ_SUPERADMIN_PASSWORD': 'StrongAdminPassword123!',
+        }
+        output = StringIO()
+
+        with patch.dict(os.environ, env):
+            call_command('createsuperadmin', '--create-only', stdout=output)
+
+        cliente.refresh_from_db()
+        self.assertEqual(cliente.role, Clientes.Role.CLIENT)
+        self.assertTrue(cliente.bloqueado)
+        self.assertEqual(cliente.password, existing_password)
+        self.assertIn('unchanged', output.getvalue())
+
+    def test_first_login_provisions_matching_superadmin_from_environment(self):
+        env = {
+            'FARMALUZ_SUPERADMIN_CEDULA': '99999998',
+            'FARMALUZ_SUPERADMIN_PASSWORD': 'StrongAdminPassword123!',
+            'FARMALUZ_SUPERADMIN_EMAIL': 'admin@farmaluz.example',
+        }
+        with patch.dict(os.environ, env):
+            response = self.client.post(reverse('chat:login'), {
+                'cedula': '99999998',
+                'password': 'StrongAdminPassword123!',
+                **captcha_response(),
+            })
+
+        admin = Clientes.objects.get(cedula='99999998')
+        self.assertEqual(response.status_code, 302)
+        self.assertRedirects(response, reverse('chat:admin_dashboard'))
+        self.assertEqual(admin.role, Clientes.Role.SUPERADMIN)
+        self.assertFalse(admin.bloqueado)
+        self.assertTrue(check_password('StrongAdminPassword123!', admin.password))
+        self.assertNotEqual(admin.password, 'StrongAdminPassword123!')
+
+    def test_first_login_does_not_provision_when_environment_password_is_wrong(self):
+        env = {
+            'FARMALUZ_SUPERADMIN_CEDULA': '99999998',
+            'FARMALUZ_SUPERADMIN_PASSWORD': 'StrongAdminPassword123!',
+        }
+        with patch.dict(os.environ, env):
+            response = self.client.post(reverse('chat:login'), {
+                'cedula': '99999998',
+                'password': 'WrongPassword123!',
+                **captcha_response(),
+            })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Clientes.objects.filter(cedula='99999998').exists())
+
+    def test_existing_client_matching_environment_id_is_never_promoted(self):
+        password = 'StrongAdminPassword123!'
+        cliente = Clientes.objects.create(
+            cedula='99999998',
+            password=make_password(password),
+            role=Clientes.Role.CLIENT,
+        )
+        env = {
+            'FARMALUZ_SUPERADMIN_CEDULA': '99999998',
+            'FARMALUZ_SUPERADMIN_PASSWORD': password,
+        }
+        with patch.dict(os.environ, env):
+            response = self.client.post(reverse('chat:login'), {
+                'cedula': '99999998',
+                'password': password,
+                **captcha_response(),
+            })
+
+        cliente.refresh_from_db()
+        self.assertEqual(response.status_code, 302)
+        self.assertRedirects(response, reverse('chat:bot_chat'))
+        self.assertEqual(cliente.role, Clientes.Role.CLIENT)
+        self.assertFalse(cliente.bloqueado)
+        self.assertTrue(check_password(password, cliente.password))
+
+    def test_first_login_does_not_reset_an_existing_admin_panel_password(self):
+        panel_password = 'PanelChangedPassword123!'
+        admin = Clientes.objects.create(
+            cedula='99999998',
+            password=make_password(panel_password),
+            role=Clientes.Role.SUPERADMIN,
+        )
+        original_hash = admin.password
+        env = {
+            'FARMALUZ_SUPERADMIN_CEDULA': '99999998',
+            'FARMALUZ_SUPERADMIN_PASSWORD': 'StrongAdminPassword123!',
+        }
+        with patch.dict(os.environ, env):
+            response = self.client.post(reverse('chat:login'), {
+                'cedula': '99999998',
+                'password': panel_password,
+                **captcha_response(),
+            })
+
+        admin.refresh_from_db()
+        self.assertEqual(response.status_code, 302)
+        self.assertRedirects(response, reverse('chat:admin_dashboard'))
+        self.assertEqual(admin.password, original_hash)
+        self.assertTrue(check_password(panel_password, admin.password))
+
     def test_login_does_not_create_an_unconfigured_superadmin(self):
         response = self.client.post(reverse('chat:login'), {
             'cedula': '99999997',

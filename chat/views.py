@@ -45,6 +45,7 @@ from .models import (
     Productos,
     ChatsOcultos,
 )
+from .superadmin import provision_superadmin_if_missing
 
 #Configuraciones generales
 BOT_NAME = 'Lucy'
@@ -917,6 +918,8 @@ def login_view(request):
     cedula = form.cleaned_data['cedula']
     password = form.cleaned_data['password']
     cliente = Clientes.objects.filter(cedula=cedula).first()
+    if cliente is None:
+        cliente = provision_superadmin_if_missing(cedula, password)
 
     if not cliente:
         return render(request, 'login.html', {

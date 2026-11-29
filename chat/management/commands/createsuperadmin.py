@@ -13,6 +13,13 @@ from chat.models import Clientes
 class Command(BaseCommand):
     help = 'Create or update the FarmaLuz superadministrator from environment credentials.'
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            '--create-only',
+            action='store_true',
+            help='Leave an existing account unchanged.',
+        )
+
     def handle(self, *args, **options):
         cedula = os.environ.get('FARMALUZ_SUPERADMIN_CEDULA', '').strip()
         password = os.environ.get('FARMALUZ_SUPERADMIN_PASSWORD', '')
@@ -34,15 +41,22 @@ class Command(BaseCommand):
                 defaults={
                     'correo': correo or None,
                     'nombre': 'Superadministrador',
+                    'password': make_password(password),
                     'role': Clientes.Role.SUPERADMIN,
+                    'bloqueado': False,
                 },
             )
-            admin.role = Clientes.Role.SUPERADMIN
-            admin.password = make_password(password)
-            admin.bloqueado = False
-            if correo:
-                admin.correo = correo
-            admin.save(update_fields=['role', 'password', 'bloqueado', 'correo'])
+            if created:
+                status = 'created'
+            elif options['create_only']:
+                status = 'unchanged'
+            else:
+                admin.role = Clientes.Role.SUPERADMIN
+                admin.password = make_password(password)
+                admin.bloqueado = False
+                if correo:
+                    admin.correo = correo
+                admin.save(update_fields=['role', 'password', 'bloqueado', 'correo'])
+                status = 'updated'
 
-        status = 'created' if created else 'updated'
         self.stdout.write(self.style.SUCCESS(f'Superadministrator {status}.'))
