@@ -9,9 +9,10 @@ from unittest.mock import patch
 from captcha.models import CaptchaStore
 from django.contrib import admin
 from django.contrib.auth.hashers import check_password, make_password
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
-from django.test import Client
-from django.test import TestCase
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -912,6 +913,62 @@ class SessionTimeoutTests(TestCase):
 
 
 class AuthTemplateSecurityTests(TestCase):
+    def test_csrf_trusted_origins_include_production_fallback_and_trim_env_values(self):
+        from asistente_virtual.settings import _build_csrf_trusted_origins
+
+        origins = _build_csrf_trusted_origins(
+            ['.preview.farmaluz.example', 'localhost'],
+            ' https://custom.farmaluz.example/ , https://*.vercel.app , ',
+            debug=False,
+        )
+
+        self.assertIn('https://asistente-botchat.vercel.app', origins)
+        self.assertIn('https://*.preview.farmaluz.example', origins)
+        self.assertIn('https://custom.farmaluz.example', origins)
+        self.assertIn('https://*.vercel.app', origins)
+        self.assertNotIn('http://custom.farmaluz.example', origins)
+        self.assertIn(
+            'https://asistente-botchat.vercel.app',
+            settings.CSRF_TRUSTED_ORIGINS,
+        )
+        with self.assertRaises(ImproperlyConfigured):
+            _build_csrf_trusted_origins(
+                [],
+                'https://custom.farmaluz.example/path',
+                debug=False,
+            )
+
+    @override_settings(
+        ALLOWED_HOSTS=['preview.farmaluz.example'],
+        CSRF_TRUSTED_ORIGINS=['https://asistente-botchat.vercel.app'],
+        SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+        SECURE_SSL_REDIRECT=False,
+        CSRF_COOKIE_SECURE=True,
+        SESSION_COOKIE_SECURE=True,
+    )
+    def test_https_post_from_trusted_vercel_origin_passes_csrf_validation(self):
+        client = Client(enforce_csrf_checks=True)
+        login_url = reverse('chat:login')
+        response = client.get(
+            login_url,
+            secure=True,
+            HTTP_HOST='preview.farmaluz.example',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(client.cookies['csrftoken']['secure'])
+        token = client.cookies['csrftoken'].value
+        response = client.post(
+            login_url,
+            {'csrfmiddlewaretoken': token},
+            secure=True,
+            HTTP_HOST='preview.farmaluz.example',
+            HTTP_ORIGIN='https://asistente-botchat.vercel.app',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertNotEqual(response.status_code, 403)
+
     def test_auth_forms_render_captcha_under_csp(self):
         for url in (
             reverse('chat:login'),
